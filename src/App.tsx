@@ -7,7 +7,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   Zap, Radio, Terminal, Clock, Award, 
   ExternalLink, Copy, Check, RefreshCw, AlertCircle, 
-  Settings2, CheckCircle2, ShieldAlert
+  Settings2, CheckCircle2, ShieldAlert, Bell
 } from 'lucide-react';
 import { nip19 } from 'nostr-tools';
 import bitcoinSoundUrl from '../src/TheButterZone-NostrAuction.wav';
@@ -37,12 +37,14 @@ const RELAY_WATCHDOG_INTERVAL_MS = 5000;
 const RELAY_HEARTBEAT_INTERVAL_MS = 30000;
 
 const DEFAULT_RELAYS = [
-  "wss://nos.lol",
-  "wss://relay.primal.net",
-  "wss://relay.snort.social",
-  "wss://bitcoiner.social",
   "wss://relay.ditto.pub",
   "wss://relay.dreamith.to",
+  "wss://relay.primal.net",
+  "wss://nos.lol",
+  "wss://relay.snort.social",
+  "wss://relay.nostr.info",
+  "wss://bitcoiner.social",
+  "wss://purplerelay.com",
   "wss://poster.place/relay",
 ];
 
@@ -384,6 +386,7 @@ export default function App() {
   const startingBidNumRef = useRef<number>(DEFAULT_STARTING_BID);
   const initialBlockLoadedRef = useRef<boolean>(false);
   const wsConnectedRef = useRef<boolean>(false);
+  const oneBlockAlertPlayedRef = useRef<boolean>(false);
 
   const targetBlockNum = parseNonNegativeInt(targetBlockInput, DEFAULT_TARGET_BLOCK);
   const startingBidNum = parseNonNegativeInt(startingBidInput, DEFAULT_STARTING_BID);
@@ -440,6 +443,7 @@ export default function App() {
     setAuctionFinalized(false);
     setClosingBlockTimestamp(null);
     lastFinalizedSoundRef.current = false;
+    oneBlockAlertPlayedRef.current = false;
     const knownHeight = currentBlockHeightRef.current;
     const alreadyPastClosingBlock = knownHeight !== null && knownHeight >= targetBlockNum;
     setWasLiveBeforeClose(!alreadyPastClosingBlock);
@@ -450,6 +454,18 @@ export default function App() {
     timestampFetchInFlightRef.current = false;
     initialBlockLoadedRef.current = knownHeight !== null;
   }, [decodedEventId, anchorEventId, startingBidNum, targetBlockNum]);
+
+  // Play alert sound when exactly 1 block remains before target closing block
+  useEffect(() => {
+    if (currentBlockHeight !== null && currentBlockHeight === targetBlockNum - 1) {
+      if (!oneBlockAlertPlayedRef.current) {
+        oneBlockAlertPlayedRef.current = true;
+        if (soundEnabled) {
+          triggerSoundPlayback(false);
+        }
+      }
+    }
+  }, [currentBlockHeight, targetBlockNum, soundEnabled, triggerSoundPlayback]);
 
   // Resolves block hash -> block object -> exact Unix timestamp (seconds) from mempool.space.
   const fetchClosingBlockTimestamp = useCallback(async (blockHeight: number): Promise<number | null> => {
@@ -1499,6 +1515,19 @@ export default function App() {
 
       {/* Main Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col gap-8">
+
+        {/* Warning when exactly 1 block remains */}
+        {currentBlockHeight !== null && currentBlockHeight === targetBlockNum - 1 && !auctionClosed && (
+          <div className="rounded-xl bg-orange-950/60 border border-orange-500/50 p-4 flex items-start gap-3 text-xs font-mono text-orange-200 animate-pulse">
+            <Bell className="w-5 h-5 text-orange-400 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold uppercase tracking-wider text-orange-300 block mb-0.5">
+                1 Block Remaining Until Closing Block {targetBlockNum.toLocaleString()}!
+              </span>
+              Keep this tab visible and focused in the foreground so the Mempool WebSocket can live-witness the closing block and lock in the final bids!
+            </div>
+          </div>
+        )}
 
         {/* Warning when page was not live-witnessed in a foreground-focused tab prior to closing block */}
         {auctionClosed && !wasLiveBeforeClose && (
