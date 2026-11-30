@@ -46,6 +46,7 @@ const DEFAULT_RELAYS = [
   "wss://bitcoiner.social",
   "wss://purplerelay.com",
   "wss://poster.place/relay",
+  "wss://nostr.bitcoiner.social",
 ];
 
 function isTabForegroundFocused(): boolean {
