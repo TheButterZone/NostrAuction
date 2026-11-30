@@ -40,12 +40,11 @@ const DEFAULT_RELAYS = [
   "wss://relay.ditto.pub",
   "wss://relay.dreamith.to",
   "wss://relay.primal.net",
+  "wss://relay.damus.io",
   "wss://nos.lol",
-  "wss://relay.snort.social",
-  "wss://relay.nostr.info",
   "wss://bitcoiner.social",
   "wss://purplerelay.com",
-  "wss://poster.place/relay",
+  "wss://relay.cyberguy.fyi",
   "wss://nostr.bitcoiner.social",
 ];
 
