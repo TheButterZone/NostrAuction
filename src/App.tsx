@@ -28,6 +28,11 @@ interface RelayStatus {
   error?: string;
 }
 
+interface RawThreadEvent {
+  ev: any;
+  relayUrl: string;
+}
+
 const DEFAULT_TEST_NEVENT = "nevent1qgspnzhy9x60m7m66rg9c6rhcwev0k66ahllj72xst799l2sar8wy7sqyz00g9htar9cly8nu9pag5ydrnjtvf0lra7qar4ts4jauyyuh0cavmdttpz";
 const DEFAULT_STARTING_BID = 250000;
 const DEFAULT_TARGET_BLOCK = 977136;
@@ -47,6 +52,36 @@ const DEFAULT_RELAYS = [
   "wss://relay.cyberguy.fyi",
   "wss://nostr.bitcoiner.social",
 ];
+
+function ensureMapRef<K, V>(refObj: { current: Map<K, V> | null | undefined } | null | undefined): Map<K, V> {
+  if (refObj && typeof refObj === 'object') {
+    if (!(refObj.current instanceof Map)) {
+      refObj.current = new Map<K, V>();
+    }
+    return refObj.current;
+  }
+  return new Map<K, V>();
+}
+
+function ensureArrayRef<T>(refObj: { current: T[] | null | undefined } | null | undefined): T[] {
+  if (refObj && typeof refObj === 'object') {
+    if (!Array.isArray(refObj.current)) {
+      refObj.current = [];
+    }
+    return refObj.current;
+  }
+  return [];
+}
+
+function ensureSetRef<T>(refObj: { current: Set<T> | null | undefined } | null | undefined): Set<T> {
+  if (refObj && typeof refObj === 'object') {
+    if (!(refObj.current instanceof Set)) {
+      refObj.current = new Set<T>();
+    }
+    return refObj.current;
+  }
+  return new Set<T>();
+}
 
 function isTabForegroundFocused(): boolean {
   if (typeof document === 'undefined') return true;
@@ -126,7 +161,6 @@ function resolveTopBids(
   const maxAmount = Math.max(...qualifying.map(b => b.amountSats));
   const atMax = qualifying.filter(b => b.amountSats === maxAmount);
 
-  // Deduplicate by normalized pubkey so repeat posts of the same top amount by one npub do not self-tie
   const bestByPubkey = new Map<string, Bid>();
   for (const bid of atMax) {
     const key = normalizePubkey(bid.pubkey) || bid.id;
@@ -239,7 +273,14 @@ export function extractSatsFromText(text: string, startingBidSats: number = 0): 
         candidates.push(Math.round(num * 1000000));
       }
     } else {
-      if (rawNum.startsWith('+') || rawNum.includes('.')) continue;
+      if (rawNum.startsWith('+')) continue;
+      if (rawNum.includes('.')) {
+        const dec = parseFloat(rawNum);
+        if (!isNaN(dec) && dec > 0 && dec < 1) {
+          candidates.push(Math.round(dec * 100000000));
+        }
+        continue;
+      }
       const val = parseInt(rawNum, 10);
       if (!isNaN(val) && val >= 0) {
         candidates.push(val);
@@ -256,7 +297,6 @@ export function extractSatsFromText(text: string, startingBidSats: number = 0): 
 }
 
 export default function App() {
-  // Parse URL parameters or defaults
   const [neventInput, setNeventInput] = useState<string>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('nevent') || params.get('e') || DEFAULT_TEST_NEVENT;
@@ -281,13 +321,11 @@ export default function App() {
     return block !== null ? block : String(DEFAULT_TARGET_BLOCK);
   });
 
-  // Decoded event details
   const [decodedEventId, setDecodedEventId] = useState<string>('');
   const [anchorEventId, setAnchorEventId] = useState<string>('');
   const [decodedRelays, setDecodedRelays] = useState<string[]>(DEFAULT_RELAYS);
   const [authorPubkey, setAuthorPubkey] = useState<string>('');
 
-  // Live Bitcoin Block Height & Closing Block Timestamp
   const [currentBlockHeight, setCurrentBlockHeight] = useState<number | null>(null);
   const [closingBlockTimestamp, setClosingBlockTimestamp] = useState<number | null>(null);
   const [liveWitnessedAt, setLiveWitnessedAt] = useState<string | null>(null);
@@ -297,7 +335,6 @@ export default function App() {
   const [blockFetchError, setBlockFetchError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
 
-  // Bids state
   const [bids, setBids] = useState<Bid[]>([]);
   const [relaysStatus, setRelaysStatus] = useState<RelayStatus[]>([]);
   const [isListening, setIsListening] = useState<boolean>(false);
@@ -372,9 +409,11 @@ export default function App() {
     }
   }, [auctionFinalized, wasLiveBeforeClose, soundEnabled, triggerSoundPlayback]);
 
-  // WebSocket & block-state refs
   const stopRelayConnectionsRef = useRef<(() => void) | null>(null);
   const bidsRef = useRef<Bid[]>([]);
+  const rawThreadEventsRef = useRef>(new Map());
+  const simulatedBidsRef = useRef<Bid[]>([]);
+  const rootIdsRef = useRef<Set<string>>(new Set());
   const wasLiveBeforeCloseRef = useRef<boolean>(true);
   const currentBlockHeightRef = useRef<number | null>(null);
   const liveCloseLockedRef = useRef<boolean>(false);
@@ -391,15 +430,46 @@ export default function App() {
   const targetBlockNum = parseNonNegativeInt(targetBlockInput, DEFAULT_TARGET_BLOCK);
   const startingBidNum = parseNonNegativeInt(startingBidInput, DEFAULT_STARTING_BID);
 
+  const rebuildBidsFromCache = useCallback((minBidSats: number) => {
+    const cache = ensureMapRef<string, RawThreadEvent>(rawThreadEventsRef);
+    const roots = ensureSetRef<string>(rootIdsRef);
+    const simBids = ensureArrayRef<Bid>(simulatedBidsRef);
+    const parsedFromThread: Bid[] = [];
+
+    cache.forEach(({ ev, relayUrl }, evId) => {
+      if (roots.has(evId)) return;
+      if (!ev || typeof ev.content !== 'string' || !ev.pubkey) return;
+      const amount = extractSatsFromText(ev.content, minBidSats);
+      if (amount && amount > 0) {
+        parsedFromThread.push({
+          id: evId,
+          pubkey: String(ev.pubkey).toLowerCase(),
+          content: ev.content,
+          amountSats: amount,
+          createdAt: typeof ev.created_at === 'number' ? ev.created_at : Math.floor(Date.now() / 1000),
+          relayUrl,
+        });
+      }
+    });
+
+    const combined = [...parsedFromThread, ...simBids].sort(compareBidsByAmount);
+    if (bidsRef && typeof bidsRef === 'object') {
+      bidsRef.current = combined;
+    }
+    setBids(combined);
+  }, []);
+
   useEffect(() => {
     targetBlockNumRef.current = targetBlockNum;
   }, [targetBlockNum]);
 
   useEffect(() => {
     startingBidNumRef.current = startingBidNum;
-  }, [startingBidNum]);
+    if (!liveCloseLockedRef.current) {
+      rebuildBidsFromCache(startingBidNum);
+    }
+  }, [startingBidNum, rebuildBidsFromCache]);
 
-  // Parse primary + optional secondary anchor relay hints using nostr-tools
   useEffect(() => {
     try {
       const primary = decodeNeventDetails(neventInput);
@@ -433,7 +503,6 @@ export default function App() {
     }
   }, [neventInput, anchorInput]);
 
-  // Reset auction-finalization state when the auction parameters change.
   useEffect(() => {
     setFinalizedWinner(null);
     setFinalizedTiedWinners([]);
@@ -455,7 +524,6 @@ export default function App() {
     initialBlockLoadedRef.current = knownHeight !== null;
   }, [decodedEventId, anchorEventId, startingBidNum, targetBlockNum]);
 
-  // Play alert sound when exactly 1 block remains before target closing block
   useEffect(() => {
     if (currentBlockHeight !== null && currentBlockHeight === targetBlockNum - 1) {
       if (!oneBlockAlertPlayedRef.current) {
@@ -467,7 +535,6 @@ export default function App() {
     }
   }, [currentBlockHeight, targetBlockNum, soundEnabled, triggerSoundPlayback]);
 
-  // Resolves block hash -> block object -> exact Unix timestamp (seconds) from mempool.space.
   const fetchClosingBlockTimestamp = useCallback(async (blockHeight: number): Promise<number | null> => {
     try {
       const hashRes = await fetch(`https://mempool.space/api/block-height/${blockHeight}`, { cache: 'no-store' });
@@ -492,7 +559,7 @@ export default function App() {
     setClosingBlockTimestamp(blockTimestamp);
     setLiveWitnessedAt(witnessIso);
 
-    const snapshot = finalizationSnapshotRef.current || bidsRef.current;
+    const snapshot = finalizationSnapshotRef.current || ensureArrayRef<Bid>(bidsRef);
     const { winner, tiedWinners } = resolveTopBids(snapshot, startingBidNum, blockTimestamp);
 
     setFinalizedWinner(winner);
@@ -556,7 +623,7 @@ export default function App() {
           // Foreground tab received the target block over Mempool WS: lock immediately.
           if (wasLiveBeforeCloseRef.current && !liveCloseLockedRef.current) {
             liveCloseLockedRef.current = true;
-            finalizationSnapshotRef.current = [...bidsRef.current];
+            finalizationSnapshotRef.current = [...ensureArrayRef<Bid>(bidsRef)];
             liveWitnessedAtRef.current = arrivalIso;
             setLiveWitnessedAt(arrivalIso);
             stopRelayConnectionsRef.current?.();
@@ -798,12 +865,17 @@ export default function App() {
   // Connect to Relays WebSocket with jittered backoff, watchdog, tab wake-up, and batched ID walking
   useEffect(() => {
     if (!decodedEventId || decodedRelays.length === 0) return;
-
     if (liveCloseLockedRef.current || auctionFinalized) return;
 
     setIsListening(true);
+    ensureMapRef<string, RawThreadEvent>(rawThreadEventsRef).clear();
+    if (simulatedBidsRef && typeof simulatedBidsRef === 'object') {
+      simulatedBidsRef.current = [];
+    }
     setBids([]);
-    bidsRef.current = [];
+    if (bidsRef && typeof bidsRef === 'object') {
+      bidsRef.current = [];
+    }
 
     const sockets = new Map<string, WebSocket>();
     const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -813,6 +885,9 @@ export default function App() {
     const rootEventIds = Array.from(
       new Set([decodedEventId, anchorEventId].map(id => id.toLowerCase()).filter(Boolean))
     );
+    const roots = ensureSetRef<string>(rootIdsRef);
+    roots.clear();
+    for (const rId of rootEventIds) roots.add(rId);
 
     const discoveredEventIds = new Set<string>(rootEventIds);
     const queuedWalkIds = new Set<string>(rootEventIds);
@@ -1186,6 +1261,9 @@ export default function App() {
     if (seenSet && seenSet.has(evId)) return;
     if (seenSet) seenSet.add(evId);
 
+    ensureMapRef<string, RawThreadEvent>(rawThreadEventsRef).set(evId, { ev, relayUrl });
+    if (ensureSetRef<string>(rootIdsRef).has(evId)) return;
+
     const content = ev.content;
     const amount = extractSatsFromText(content, startingBidNumRef.current);
 
@@ -1199,9 +1277,12 @@ export default function App() {
         relayUrl: relayUrl
       };
 
-      if (bidsRef.current.some(b => b.id === newBid.id)) return;
-      const nextBids = [...bidsRef.current, newBid].sort(compareBidsByAmount);
-      bidsRef.current = nextBids;
+      const currentBids = ensureArrayRef<Bid>(bidsRef);
+      if (currentBids.some(b => b.id === newBid.id)) return;
+      const nextBids = [...currentBids, newBid].sort(compareBidsByAmount);
+      if (bidsRef && typeof bidsRef === 'object') {
+        bidsRef.current = nextBids;
+      }
       setBids(nextBids);
     }
   };
@@ -1219,8 +1300,14 @@ export default function App() {
       relayUrl: decodedRelays[0] || 'wss://relay.damus.io'
     };
 
-    const nextBids = [...bidsRef.current, simulatedBid].sort(compareBidsByAmount);
-    bidsRef.current = nextBids;
+    const simList = [...ensureArrayRef<Bid>(simulatedBidsRef), simulatedBid];
+    if (simulatedBidsRef && typeof simulatedBidsRef === 'object') {
+      simulatedBidsRef.current = simList;
+    }
+    const nextBids = [...ensureArrayRef<Bid>(bidsRef), simulatedBid].sort(compareBidsByAmount);
+    if (bidsRef && typeof bidsRef === 'object') {
+      bidsRef.current = nextBids;
+    }
     setBids(nextBids);
   };
 
