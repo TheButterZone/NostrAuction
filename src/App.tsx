@@ -161,6 +161,7 @@ function resolveTopBids(
   const maxAmount = Math.max(...qualifying.map(b => b.amountSats));
   const atMax = qualifying.filter(b => b.amountSats === maxAmount);
 
+  // Deduplicate by normalized pubkey so repeat posts of the same top amount by one npub do not self-tie
   const bestByPubkey = new Map<string, Bid>();
   for (const bid of atMax) {
     const key = normalizePubkey(bid.pubkey) || bid.id;
@@ -297,6 +298,7 @@ export function extractSatsFromText(text: string, startingBidSats: number = 0): 
 }
 
 export default function App() {
+  // Parse URL parameters or defaults
   const [neventInput, setNeventInput] = useState<string>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('nevent') || params.get('e') || DEFAULT_TEST_NEVENT;
@@ -321,11 +323,13 @@ export default function App() {
     return block !== null ? block : String(DEFAULT_TARGET_BLOCK);
   });
 
+  // Decoded event details
   const [decodedEventId, setDecodedEventId] = useState<string>('');
   const [anchorEventId, setAnchorEventId] = useState<string>('');
   const [decodedRelays, setDecodedRelays] = useState<string[]>(DEFAULT_RELAYS);
   const [authorPubkey, setAuthorPubkey] = useState<string>('');
 
+  // Live Bitcoin Block Height & Closing Block Timestamp
   const [currentBlockHeight, setCurrentBlockHeight] = useState<number | null>(null);
   const [closingBlockTimestamp, setClosingBlockTimestamp] = useState<number | null>(null);
   const [liveWitnessedAt, setLiveWitnessedAt] = useState<string | null>(null);
@@ -335,6 +339,7 @@ export default function App() {
   const [blockFetchError, setBlockFetchError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
 
+  // Bids state
   const [bids, setBids] = useState<Bid[]>([]);
   const [relaysStatus, setRelaysStatus] = useState<RelayStatus[]>([]);
   const [isListening, setIsListening] = useState<boolean>(false);
@@ -409,6 +414,7 @@ export default function App() {
     }
   }, [auctionFinalized, wasLiveBeforeClose, soundEnabled, triggerSoundPlayback]);
 
+  // WebSocket & block-state refs
   const stopRelayConnectionsRef = useRef<(() => void) | null>(null);
   const bidsRef = useRef<Bid[]>([]);
   const rawThreadEventsRef = useRef>(new Map());
@@ -470,6 +476,7 @@ export default function App() {
     }
   }, [startingBidNum, rebuildBidsFromCache]);
 
+  // Parse primary + optional secondary anchor relay hints using nostr-tools
   useEffect(() => {
     try {
       const primary = decodeNeventDetails(neventInput);
@@ -503,6 +510,7 @@ export default function App() {
     }
   }, [neventInput, anchorInput]);
 
+  // Reset auction-finalization state when the auction parameters change.
   useEffect(() => {
     setFinalizedWinner(null);
     setFinalizedTiedWinners([]);
@@ -524,6 +532,7 @@ export default function App() {
     initialBlockLoadedRef.current = knownHeight !== null;
   }, [decodedEventId, anchorEventId, startingBidNum, targetBlockNum]);
 
+  // Play alert sound when exactly 1 block remains before target closing block
   useEffect(() => {
     if (currentBlockHeight !== null && currentBlockHeight === targetBlockNum - 1) {
       if (!oneBlockAlertPlayedRef.current) {
@@ -535,6 +544,7 @@ export default function App() {
     }
   }, [currentBlockHeight, targetBlockNum, soundEnabled, triggerSoundPlayback]);
 
+  // Resolves block hash -> block object -> exact Unix timestamp (seconds) from mempool.space.
   const fetchClosingBlockTimestamp = useCallback(async (blockHeight: number): Promise<number | null> => {
     try {
       const hashRes = await fetch(`https://mempool.space/api/block-height/${blockHeight}`, { cache: 'no-store' });
