@@ -252,7 +252,12 @@ export default function AuctionsDirectory() {
       <header className="flex flex-wrap items-center justify-between gap-4 px-4 sm:px-6 py-4 border-b border-slate-800/80 bg-slate-900/55 backdrop-blur-md sticky top-0 z-50">
         <div className="flex items-center gap-3">
           <a
-            href="./"
+            href="./#/"
+            onClick={() => {
+              if (window.location.hash) {
+                window.location.hash = '';
+              }
+            }}
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg border border-slate-700 transition-colors"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
