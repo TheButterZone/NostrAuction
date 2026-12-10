@@ -1583,8 +1583,9 @@ export default function App() {
         <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-400">
           <a href="#auction-hero" className="hover:text-amber-400 transition-colors whitespace-nowrap shrink-0">Auction Details</a>
           <a href="#highest-bidder" className="hover:text-amber-400 transition-colors whitespace-nowrap shrink-0">Highest Bid</a>
-          <a href="#live-feed" className="hover:text-amber-400 transition-colors whitespace-nowrap shrink-0">Bids</a>
+          <a href="#live-bids" className="hover:text-amber-400 transition-colors whitespace-nowrap shrink-0">Bids</a>
           <a href="#relays" className="hover:text-amber-400 transition-colors whitespace-nowrap shrink-0">Relays</a>
+          <a href="https://nostrauction.shakespeare.wtf/#/auctions" target="_blank" rel="noopener noreferrer" className="hover:text-amber-400 transition-colors whitespace-nowrap shrink-0">Live Auctions</a>
         </nav>
 
         {/* Desktop action button */}
@@ -1998,7 +1999,7 @@ export default function App() {
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 items-start">
           
           {/* Left 2 Cols: Bids Ranked by Amount */}
-          <section id="live-feed" className="lg:col-span-2 rounded-2xl bg-slate-900/80 border border-slate-800/80 p-6 md:p-8 shadow-xl">
+          <section id="live-bids" className="lg:col-span-2 rounded-2xl bg-slate-900/80 border border-slate-800/80 p-6 md:p-8 shadow-xl">
             <div className="flex items-center justify-between mb-6">
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-amber-400">
