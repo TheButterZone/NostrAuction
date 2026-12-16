@@ -77,55 +77,131 @@ function truncatePubkey(pubkey: string): string {
   }
 }
 
+function hasAuctionHashtag(ev: any): boolean {
+  if (Array.isArray(ev?.tags)) {
+    const tagged = ev.tags.some(
+      (tag: unknown) =>
+        Array.isArray(tag) &&
+        tag[0] === 't' &&
+        typeof tag[1] === 'string' &&
+        tag[1].toLowerCase() === 'nostrauction'
+    );
+    if (tagged) return true;
+  }
+  return typeof ev?.content === 'string' && /(?:^|\s)#nostrauction\b/i.test(ev.content);
+}
+
+function parseInlineAuctionTerms(content: string): { startingBidSats: number; targetBlock: number } | null {
+  const blockMatch =
+    content.match(/\b(?:closing\s*block|end(?:ing)?\s*block|target\s*block|block(?:\s*height)?)\s*[:=#-]?\s*(\d{5,8})\b/i) ||
+    content.match(/@\s*block\s*[:=#-]?\s*(\d{5,8})\b/i);
+
+  if (!blockMatch) return null;
+
+  const targetBlock = parseNonNegativeInt(blockMatch[1], 0);
+  if (targetBlock <= 0) return null;
+
+  const bidMatch = content.match(
+    /\b(?:start(?:ing)?\s*bid|min(?:imum)?\s*bid|start|reserve)\s*[:=#-]?\s*([\d,]+)(?:\s*sats?)?\b/i
+  );
+  const startingBidSats = bidMatch
+    ? parseNonNegativeInt(bidMatch[1].replace(/,/g, ''), DEFAULT_STARTING_BID)
+    : DEFAULT_STARTING_BID;
+
+  return { startingBidSats, targetBlock };
+}
+
 function extractAuctionFromEvent(ev: any, relayUrl: string): DiscoveredAuction | null {
   if (!ev || typeof ev.content !== 'string' || !ev.id || !ev.pubkey) return null;
 
-  const urlMatch = ev.content.match(/https?:\/\/nostrauction\.shakespeare\.wtf\/[^\s<>"')]+/i);
-  if (!urlMatch) return null;
+  const authorPubkey = ev.pubkey.toLowerCase();
+  const createdAt = typeof ev.created_at === 'number' ? ev.created_at : 0;
 
-  let parsedUrl: URL;
+  // Path 1: Explicit nostrauction.shakespeare.wtf link (e.g., reply note or kind:30023 article)
+  const urlMatch = ev.content.match(/https?:\/\/nostrauction\.shakespeare\.wtf\/[^\s<>"')]+/i);
+  if (urlMatch) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(urlMatch[0]);
+    } catch {
+      return null;
+    }
+
+    const neventRaw = parsedUrl.searchParams.get('nevent') || parsedUrl.searchParams.get('e') || '';
+    const targetEventId = decodeEventHexId(neventRaw);
+    if (!targetEventId) return null;
+
+    const anchorRaw = parsedUrl.searchParams.get('anchor') || '';
+    const startingBidSats = parseNonNegativeInt(
+      parsedUrl.searchParams.get('start') ||
+        parsedUrl.searchParams.get('starting_bid') ||
+        parsedUrl.searchParams.get('bid'),
+      DEFAULT_STARTING_BID
+    );
+    const targetBlock = parseNonNegativeInt(
+      parsedUrl.searchParams.get('block') ||
+        parsedUrl.searchParams.get('height') ||
+        parsedUrl.searchParams.get('closing_block'),
+      0
+    );
+
+    if (targetBlock <= 0) return null;
+
+    const localParams = new URLSearchParams();
+    localParams.set('nevent', neventRaw);
+    if (anchorRaw) localParams.set('anchor', anchorRaw);
+    localParams.set('start', String(startingBidSats));
+    localParams.set('block', String(targetBlock));
+
+    return {
+      eventId: targetEventId,
+      authorPubkey,
+      noteContent: ev.content,
+      createdAt,
+      relayUrl,
+      neventParam: neventRaw,
+      anchorParam: anchorRaw,
+      startingBidSats,
+      targetBlock,
+      launchUrl: `https://nostrauction.shakespeare.wtf/?${localParams.toString()}`,
+    };
+  }
+
+  // Path 2: Single-post announcement with #nostrauction and inline block/start terms (no ex post facto link needed)
+  if (!hasAuctionHashtag(ev) || !/^[0-9a-fA-F]{64}$/.test(ev.id)) {
+    return null;
+  }
+
+  const inlineTerms = parseInlineAuctionTerms(ev.content);
+  if (!inlineTerms) return null;
+
+  const eventHexId = ev.id.toLowerCase();
+  let neventEncoded = '';
   try {
-    parsedUrl = new URL(urlMatch[0]);
+    neventEncoded = nip19.neventEncode({
+      id: eventHexId,
+      author: authorPubkey,
+      relays: [relayUrl],
+    });
   } catch {
     return null;
   }
 
-  const neventRaw = parsedUrl.searchParams.get('nevent') || parsedUrl.searchParams.get('e') || '';
-  const targetEventId = decodeEventHexId(neventRaw);
-  if (!targetEventId) return null;
-
-  const anchorRaw = parsedUrl.searchParams.get('anchor') || '';
-  const startingBidSats = parseNonNegativeInt(
-    parsedUrl.searchParams.get('start') ||
-      parsedUrl.searchParams.get('starting_bid') ||
-      parsedUrl.searchParams.get('bid'),
-    DEFAULT_STARTING_BID
-  );
-  const targetBlock = parseNonNegativeInt(
-    parsedUrl.searchParams.get('block') ||
-      parsedUrl.searchParams.get('height') ||
-      parsedUrl.searchParams.get('closing_block'),
-    0
-  );
-
-  if (targetBlock <= 0) return null;
-
   const localParams = new URLSearchParams();
-  localParams.set('nevent', neventRaw);
-  if (anchorRaw) localParams.set('anchor', anchorRaw);
-  localParams.set('start', String(startingBidSats));
-  localParams.set('block', String(targetBlock));
+  localParams.set('nevent', neventEncoded);
+  localParams.set('start', String(inlineTerms.startingBidSats));
+  localParams.set('block', String(inlineTerms.targetBlock));
 
   return {
-    eventId: targetEventId,
-    authorPubkey: ev.pubkey.toLowerCase(),
+    eventId: eventHexId,
+    authorPubkey,
     noteContent: ev.content,
-    createdAt: typeof ev.created_at === 'number' ? ev.created_at : 0,
+    createdAt,
     relayUrl,
-    neventParam: neventRaw,
-    anchorParam: anchorRaw,
-    startingBidSats,
-    targetBlock,
+    neventParam: neventEncoded,
+    anchorParam: '',
+    startingBidSats: inlineTerms.startingBidSats,
+    targetBlock: inlineTerms.targetBlock,
     launchUrl: `https://nostrauction.shakespeare.wtf/?${localParams.toString()}`,
   };
 }
@@ -191,8 +267,8 @@ export default function AuctionsDirectory() {
 
           ws.onopen = () => {
             if (finished || !ws) return;
-            ws.send(JSON.stringify(['REQ', 'tag_sub', { kinds: [1, 1111], '#t': ['nostrauction'], limit: 200 }]));
-            ws.send(JSON.stringify(['REQ', 'search_sub', { kinds: [1, 1111], search: 'nostrauction.shakespeare.wtf', limit: 200 }]));
+            ws.send(JSON.stringify(['REQ', 'tag_sub', { kinds: [1, 1111, 30023], '#t': ['nostrauction'], limit: 200 }]));
+            ws.send(JSON.stringify(['REQ', 'search_sub', { kinds: [1, 1111, 30023], search: 'nostrauction.shakespeare.wtf', limit: 200 }]));
             ws.send(JSON.stringify(['REQ', 'recent_sub', { kinds: [1, 1111], since: sinceTimestamp, limit: 500 }]));
           };
 
@@ -354,10 +430,10 @@ export default function AuctionsDirectory() {
             Live Nostr Bitcoin Auctions
           </h1>
           <p className="text-sm text-slate-300 leading-relaxed">
-            One-shot snapshot across {DEFAULT_RELAYS.length} Nostr relays for notes linking <code className="text-amber-300 font-mono text-xs">nostrauction.shakespeare.wtf</code> whose closing block height has not yet been reached.
+            One-shot snapshot across {DEFAULT_RELAYS.length} Nostr relays for active auctions whose closing block height has not yet been reached.
           </p>
           <p className="text-xs text-slate-400 font-mono mt-2">
-            Auctioneers: include your <code className="text-slate-200">nostrauction.shakespeare.wtf/?...</code> link and hashtag <code className="text-amber-300">#nostrauction</code> in your auction announcement note so all relays index it.
+            Auctioneers: include <code className="text-amber-300">#nostrauction</code> and a closing block (e.g. <code className="text-slate-200">block: 930000</code>, optional <code className="text-slate-200">start: 250000</code>) in a single note, or reply / update a <code className="text-slate-200">kind:30023</code> article with your <code className="text-slate-200">nostrauction.shakespeare.wtf/?...</code> link.
           </p>
         </div>
 
