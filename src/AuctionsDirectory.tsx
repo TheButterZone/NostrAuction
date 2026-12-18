@@ -69,6 +69,18 @@ function parseNonNegativeInt(raw: string | null, fallback: number): number {
   return parsed;
 }
 
+function parseBidSats(raw: string | null, fallback: number): number {
+  if (!raw || !raw.trim()) return fallback;
+  const cleaned = raw.trim().toLowerCase().replace(/\s+/g, '');
+  const suffixMatch = cleaned.match(/^(\d+(?:[.,]\d+)?)([km])$/);
+  if (suffixMatch) {
+    const num = parseFloat(suffixMatch[1].replace(',', '.'));
+    if (isNaN(num) || num < 0) return fallback;
+    return Math.round(num * (suffixMatch[2] === 'm' ? 1_000_000 : 1_000));
+  }
+  return parseNonNegativeInt(cleaned.replace(/,/g, ''), fallback);
+}
+
 function truncatePubkey(pubkey: string): string {
   if (!pubkey) return 'Unknown';
   if (pubkey.startsWith('npub1')) {
@@ -107,10 +119,10 @@ function parseInlineAuctionTerms(content: string): { startingBidSats: number; ta
   if (targetBlock <= 0) return null;
 
   const bidMatch = content.match(
-    /\b(?:start(?:ing)?\s*bid|min(?:imum)?\.?\s*bid|start|reserve)\s*[:=#-]?\s*([\d,]+)(?:\s*sats?)?\b/i
+    /\b(?:start(?:ing)?\s*bid|min(?:imum)?\.?\s*bid|start|reserve)\s*[:=#-]?\s*([\d.,]+\s*[km]?)(?:\s*sats?)?\b/i
   );
   const startingBidSats = bidMatch
-    ? parseNonNegativeInt(bidMatch[1].replace(/,/g, ''), DEFAULT_STARTING_BID)
+    ? parseBidSats(bidMatch[1], DEFAULT_STARTING_BID)
     : DEFAULT_STARTING_BID;
 
   return { startingBidSats, targetBlock };
@@ -137,7 +149,7 @@ function extractExplicitAuctionLink(ev: any, relayUrl: string): DiscoveredAuctio
   if (!targetEventId) return null;
 
   const anchorRaw = parsedUrl.searchParams.get('anchor') || '';
-  const startingBidSats = parseNonNegativeInt(
+  const startingBidSats = parseBidSats(
     parsedUrl.searchParams.get('start') ||
       parsedUrl.searchParams.get('starting_bid') ||
       parsedUrl.searchParams.get('bid'),
@@ -474,7 +486,7 @@ export default function AuctionsDirectory() {
             One-shot snapshot across {DEFAULT_RELAYS.length} Nostr relays for active auctions whose closing block height has not yet been reached.
           </p>
           <p className="text-xs text-slate-400 font-mono mt-2">
-            Auctioneers: include <code className="text-amber-300">#nostrauction</code> and a closing block (e.g. <code className="text-slate-200">block: 930000</code>, optional <code className="text-slate-200">start: 250000</code>) in a single note, or reply / update a <code className="text-slate-200">kind:30023</code> article with your <code className="text-slate-200">nostrauction.shakespeare.wtf/?...</code> link.
+            Auctioneers: include <code className="text-amber-300">#nostrauction</code> and a closing block (e.g. <code className="text-slate-200">block: 930000</code>, optional <code className="text-slate-200">start: 250000</code> or <code className="text-slate-200">1.65m</code>) in a single note, or reply / update a <code className="text-slate-200">kind:30023</code> article with your <code className="text-slate-200">nostrauction.shakespeare.wtf/?...</code> link.
           </p>
         </div>
 
