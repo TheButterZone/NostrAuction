@@ -20,6 +20,7 @@ interface DiscoveredAuction {
   startingBidSats: number;
   targetBlock: number;
   launchUrl: string;
+  isExplicitLink: boolean;
 }
 
 const DEFAULT_STARTING_BID = 250000;
@@ -38,8 +39,12 @@ const DEFAULT_RELAYS = [
   "wss://nostr.bitcoiner.social",
 ];
 
+function stripNostrScheme(input: string): string {
+  return input.trim().replace(/^nostr:/i, '');
+}
+
 function decodeEventHexId(input: string): string {
-  const trimmed = input.trim();
+  const trimmed = stripNostrScheme(input);
   if (!trimmed) return '';
   try {
     if (trimmed.startsWith('nevent1')) {
@@ -102,7 +107,7 @@ function parseInlineAuctionTerms(content: string): { startingBidSats: number; ta
   if (targetBlock <= 0) return null;
 
   const bidMatch = content.match(
-    /\b(?:start(?:ing)?\s*bid|min(?:imum)?\s*bid|start|reserve)\s*[:=#-]?\s*([\d,]+)(?:\s*sats?)?\b/i
+    /\b(?:start(?:ing)?\s*bid|min(?:imum)?\.?\s*bid|start|reserve)\s*[:=#-]?\s*([\d,]+)(?:\s*sats?)?\b/i
   );
   const startingBidSats = bidMatch
     ? parseNonNegativeInt(bidMatch[1].replace(/,/g, ''), DEFAULT_STARTING_BID)
@@ -111,63 +116,64 @@ function parseInlineAuctionTerms(content: string): { startingBidSats: number; ta
   return { startingBidSats, targetBlock };
 }
 
-function extractAuctionFromEvent(ev: any, relayUrl: string): DiscoveredAuction | null {
-  if (!ev || typeof ev.content !== 'string' || !ev.id || !ev.pubkey) return null;
-
+function extractExplicitAuctionLink(ev: any, relayUrl: string): DiscoveredAuction | null {
   const authorPubkey = ev.pubkey.toLowerCase();
   const createdAt = typeof ev.created_at === 'number' ? ev.created_at : 0;
 
-  // Path 1: Explicit nostrauction.shakespeare.wtf link (e.g., reply note or kind:30023 article)
   const urlMatch = ev.content.match(/https?:\/\/nostrauction\.shakespeare\.wtf\/[^\s<>"')]+/i);
-  if (urlMatch) {
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(urlMatch[0]);
-    } catch {
-      return null;
-    }
+  if (!urlMatch) return null;
 
-    const neventRaw = parsedUrl.searchParams.get('nevent') || parsedUrl.searchParams.get('e') || '';
-    const targetEventId = decodeEventHexId(neventRaw);
-    if (!targetEventId) return null;
-
-    const anchorRaw = parsedUrl.searchParams.get('anchor') || '';
-    const startingBidSats = parseNonNegativeInt(
-      parsedUrl.searchParams.get('start') ||
-        parsedUrl.searchParams.get('starting_bid') ||
-        parsedUrl.searchParams.get('bid'),
-      DEFAULT_STARTING_BID
-    );
-    const targetBlock = parseNonNegativeInt(
-      parsedUrl.searchParams.get('block') ||
-        parsedUrl.searchParams.get('height') ||
-        parsedUrl.searchParams.get('closing_block'),
-      0
-    );
-
-    if (targetBlock <= 0) return null;
-
-    const localParams = new URLSearchParams();
-    localParams.set('nevent', neventRaw);
-    if (anchorRaw) localParams.set('anchor', anchorRaw);
-    localParams.set('start', String(startingBidSats));
-    localParams.set('block', String(targetBlock));
-
-    return {
-      eventId: targetEventId,
-      authorPubkey,
-      noteContent: ev.content,
-      createdAt,
-      relayUrl,
-      neventParam: neventRaw,
-      anchorParam: anchorRaw,
-      startingBidSats,
-      targetBlock,
-      launchUrl: `https://nostrauction.shakespeare.wtf/?${localParams.toString()}`,
-    };
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(urlMatch[0]);
+  } catch {
+    return null;
   }
 
-  // Path 2: Single-post announcement with #nostrauction and inline block/start terms (no ex post facto link needed)
+  const neventRaw = stripNostrScheme(
+    parsedUrl.searchParams.get('nevent') || parsedUrl.searchParams.get('e') || ''
+  );
+  const targetEventId = decodeEventHexId(neventRaw);
+  if (!targetEventId) return null;
+
+  const anchorRaw = parsedUrl.searchParams.get('anchor') || '';
+  const startingBidSats = parseNonNegativeInt(
+    parsedUrl.searchParams.get('start') ||
+      parsedUrl.searchParams.get('starting_bid') ||
+      parsedUrl.searchParams.get('bid'),
+    DEFAULT_STARTING_BID
+  );
+  const targetBlock = parseNonNegativeInt(
+    parsedUrl.searchParams.get('block') ||
+      parsedUrl.searchParams.get('height') ||
+      parsedUrl.searchParams.get('closing_block'),
+    0
+  );
+
+  if (targetBlock <= 0) return null;
+
+  const localParams = new URLSearchParams();
+  localParams.set('nevent', neventRaw);
+  if (anchorRaw) localParams.set('anchor', anchorRaw);
+  localParams.set('start', String(startingBidSats));
+  localParams.set('block', String(targetBlock));
+
+  return {
+    eventId: targetEventId,
+    authorPubkey,
+    noteContent: ev.content,
+    createdAt,
+    relayUrl,
+    neventParam: neventRaw,
+    anchorParam: anchorRaw,
+    startingBidSats,
+    targetBlock,
+    launchUrl: `https://nostrauction.shakespeare.wtf/?${localParams.toString()}`,
+    isExplicitLink: true,
+  };
+}
+
+function extractInlineAuction(ev: any, relayUrl: string): DiscoveredAuction | null {
   if (!hasAuctionHashtag(ev) || !/^[0-9a-fA-F]{64}$/.test(ev.id)) {
     return null;
   }
@@ -175,7 +181,10 @@ function extractAuctionFromEvent(ev: any, relayUrl: string): DiscoveredAuction |
   const inlineTerms = parseInlineAuctionTerms(ev.content);
   if (!inlineTerms) return null;
 
+  const authorPubkey = ev.pubkey.toLowerCase();
+  const createdAt = typeof ev.created_at === 'number' ? ev.created_at : 0;
   const eventHexId = ev.id.toLowerCase();
+
   let neventEncoded = '';
   try {
     neventEncoded = nip19.neventEncode({
@@ -203,7 +212,15 @@ function extractAuctionFromEvent(ev: any, relayUrl: string): DiscoveredAuction |
     startingBidSats: inlineTerms.startingBidSats,
     targetBlock: inlineTerms.targetBlock,
     launchUrl: `https://nostrauction.shakespeare.wtf/?${localParams.toString()}`,
+    isExplicitLink: false,
   };
+}
+
+function extractAuctionFromEvent(ev: any, relayUrl: string): DiscoveredAuction | null {
+  if (!ev || typeof ev.content !== 'string' || !ev.id || !ev.pubkey) return null;
+
+  // Prefer original auction post with #nostrauction + inline terms over a URL-only child event
+  return extractInlineAuction(ev, relayUrl) || extractExplicitAuctionLink(ev, relayUrl);
 }
 
 export default function AuctionsDirectory() {
@@ -290,7 +307,23 @@ export default function AuctionsDirectory() {
                 const parsed = extractAuctionFromEvent(msg[2], relayUrl);
                 if (parsed) {
                   const existing = byTargetEventId.get(parsed.eventId);
-                  if (!existing || parsed.createdAt < existing.createdAt) {
+                  if (!existing) {
+                    byTargetEventId.set(parsed.eventId, parsed);
+                  } else if (existing.isExplicitLink && !parsed.isExplicitLink) {
+                    // Original parent note with #nostrauction & terms always beats a URL-only child event
+                    byTargetEventId.set(parsed.eventId, {
+                      ...parsed,
+                      anchorParam: parsed.anchorParam || existing.anchorParam,
+                    });
+                  } else if (!existing.isExplicitLink && parsed.isExplicitLink) {
+                    // Keep parent note; carry forward anchor if present on child link
+                    if (!existing.anchorParam && parsed.anchorParam) {
+                      byTargetEventId.set(parsed.eventId, {
+                        ...existing,
+                        anchorParam: parsed.anchorParam,
+                      });
+                    }
+                  } else if (parsed.createdAt < existing.createdAt) {
                     byTargetEventId.set(parsed.eventId, parsed);
                   }
                 }
@@ -309,6 +342,14 @@ export default function AuctionsDirectory() {
     });
 
     await Promise.all([blockPromise, ...relayPromises]);
+
+    // Expose scan summary for DevTools inspection (console.table(window.__auctionDebug))
+    (window as any).__auctionDebug = Array.from(byTargetEventId.values()).map((a) => ({
+      id: a.eventId.slice(0, 8),
+      explicit: a.isExplicitLink,
+      createdAt: a.createdAt,
+      relay: a.relayUrl,
+    }));
 
     const results = Array.from(byTargetEventId.values()).sort((a, b) => a.targetBlock - b.targetBlock);
     setDiscoveredAuctions(results);
