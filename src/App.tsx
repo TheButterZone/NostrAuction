@@ -134,6 +134,87 @@ function parseNonNegativeInt(raw: string, fallback: number): number {
   return parsed;
 }
 
+function parseDecimalWithMixedSeparators(raw: string): number | null {
+  const cleaned = raw.trim().replace(/\s+/g, '');
+  if (!cleaned) return null;
+
+  const hasComma = cleaned.includes(',');
+  const hasDot = cleaned.includes('.');
+
+  let normalized = cleaned;
+  if (hasComma && hasDot) {
+    const lastComma = cleaned.lastIndexOf(',');
+    const lastDot = cleaned.lastIndexOf('.');
+    if (lastComma > lastDot) {
+      // European format: 1.650.000,50 -> 1650000.50
+      normalized = cleaned.replace(/\./g, '').replace(',', '.');
+    } else {
+      // US format: 1,650,000.50 -> 1650000.50
+      normalized = cleaned.replace(/,/g, '');
+    }
+  } else if (hasComma) {
+    const parts = cleaned.split(',');
+    if (parts.length === 2 && parts[1].length > 0 && parts[1].length <= 2 && parts[0].length <= 3) {
+      // Decimal shorthand like 1,65m or 2,5k
+      normalized = `${parts[0]}.${parts[1]}`;
+    } else if (/^\d{1,3}(?:,\d{3})+$/.test(cleaned)) {
+      normalized = cleaned.replace(/,/g, '');
+    } else {
+      normalized = cleaned.replace(',', '.');
+    }
+  } else if (hasDot) {
+    if (/^\d{1,3}(?:\.\d{3})+$/.test(cleaned)) {
+      // Period-grouped thousands like 1.650.000
+      normalized = cleaned.replace(/\./g, '');
+    }
+  }
+
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseBidTokenToSats(rawNum: string, unit: string): number | null {
+  if (!rawNum || rawNum.startsWith('+')) return null;
+
+  if (unit === 'btc') {
+    const btc = parseDecimalWithMixedSeparators(rawNum);
+    if (btc === null || !(btc > 0 && btc < 21000000)) return null;
+    return Math.round(btc * 100000000);
+  }
+
+  if (unit === 'sats' || unit === 'sat' || unit === 'satoshi' || unit === 'satoshis') {
+    const sats = parseDecimalWithMixedSeparators(rawNum);
+    if (sats === null || sats <= 0 || !Number.isInteger(sats)) return null;
+    return sats;
+  }
+
+  if (unit === 'k' || unit === 'm') {
+    const mult = unit === 'm' ? 1000000 : 1000;
+    const num = parseDecimalWithMixedSeparators(rawNum);
+    if (num === null || !(num > 0)) return null;
+    return Math.round(num * mult);
+  }
+
+  // Unitless number: support comma/period grouped integers and fractional BTC (< 1)
+  const trimmed = rawNum.trim();
+  if (/^\d{1,3}(?:,\d{3})+$/.test(trimmed)) {
+    return parseInt(trimmed.replace(/,/g, ''), 10);
+  }
+  if (/^\d{1,3}(?:\.\d{3})+$/.test(trimmed)) {
+    return parseInt(trimmed.replace(/\./g, ''), 10);
+  }
+  if (!trimmed.includes(',') && !trimmed.includes('.')) {
+    const val = parseInt(trimmed, 10);
+    return Number.isNaN(val) || val < 0 ? null : val;
+  }
+
+  const dec = parseDecimalWithMixedSeparators(trimmed);
+  if (dec !== null && dec > 0 && dec < 1) {
+    return Math.round(dec * 100000000);
+  }
+  return null;
+}
+
 function compareBidsByAmount(a: Bid, b: Bid): number {
   if (b.amountSats !== a.amountSats) return b.amountSats - a.amountSats;
   return a.id.localeCompare(b.id);
@@ -232,11 +313,10 @@ export function extractSatsFromText(text: string, startingBidSats: number = 0): 
     .toLowerCase()
     .replace(/https?:\/\/\S+/g, ' ')
     .replace(/\b(?:nevent1|note1|npub1|nprofile1|naddr1)[023456789acdefghjklmnpqrstuvwxyz]+\b/g, ' ')
-    .replace(/\b[0-9a-f]{16,}\b/g, ' ')
-    .replace(/,/g, '');
+    .replace(/\b[0-9a-f]{16,}\b/g, ' ');
 
   const candidates: number[] = [];
-  const tokenRegex = /([+]?\d+(?:\.\d+)?)\s*(btc|satoshis?|sats?|k|m)?(?![a-z0-9_])/g;
+  const tokenRegex = /([+]?\d+(?:[.,]\d+)*)\s*(btc|satoshis?|sats?|k|m)?(?![a-z0-9_])/g;
 
   let match: RegExpExecArray | null;
   while ((match = tokenRegex.exec(sanitized)) !== null) {
@@ -249,43 +329,9 @@ export function extractSatsFromText(text: string, startingBidSats: number = 0): 
       continue;
     }
 
-    if (unit === 'btc') {
-      if (rawNum.startsWith('+')) continue;
-      const btc = parseFloat(rawNum);
-      if (!isNaN(btc) && btc > 0 && btc < 21000000) {
-        candidates.push(Math.round(btc * 100000000));
-      }
-    } else if (unit === 'sats' || unit === 'sat' || unit === 'satoshi' || unit === 'satoshis') {
-      if (rawNum.startsWith('+') || rawNum.includes('.')) continue;
-      const sats = parseInt(rawNum, 10);
-      if (!isNaN(sats) && sats > 0) {
-        candidates.push(sats);
-      }
-    } else if (unit === 'k') {
-      if (rawNum.startsWith('+')) continue;
-      const num = parseFloat(rawNum);
-      if (!isNaN(num) && num > 0) {
-        candidates.push(Math.round(num * 1000));
-      }
-    } else if (unit === 'm') {
-      if (rawNum.startsWith('+')) continue;
-      const num = parseFloat(rawNum);
-      if (!isNaN(num) && num > 0) {
-        candidates.push(Math.round(num * 1000000));
-      }
-    } else {
-      if (rawNum.startsWith('+')) continue;
-      if (rawNum.includes('.')) {
-        const dec = parseFloat(rawNum);
-        if (!isNaN(dec) && dec > 0 && dec < 1) {
-          candidates.push(Math.round(dec * 100000000));
-        }
-        continue;
-      }
-      const val = parseInt(rawNum, 10);
-      if (!isNaN(val) && val >= 0) {
-        candidates.push(val);
-      }
+    const amount = parseBidTokenToSats(rawNum, unit);
+    if (amount !== null) {
+      candidates.push(amount);
     }
   }
 
@@ -417,7 +463,7 @@ export default function App() {
   // WebSocket & block-state refs
   const stopRelayConnectionsRef = useRef<(() => void) | null>(null);
   const bidsRef = useRef<Bid[]>([]);
-  const rawThreadEventsRef = useRef>(new Map());
+  const rawThreadEventsRef = useRef(new Map());
   const simulatedBidsRef = useRef<Bid[]>([]);
   const rootIdsRef = useRef<Set<string>>(new Set());
   const wasLiveBeforeCloseRef = useRef<boolean>(true);
