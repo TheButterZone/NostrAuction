@@ -40,6 +40,8 @@ const BLOCK_POLL_INTERVAL_MS = 60000; // every 60s
 const BATCH_FLUSH_DELAY_MS = 120;
 const RELAY_WATCHDOG_INTERVAL_MS = 5000;
 const RELAY_HEARTBEAT_INTERVAL_MS = 30000;
+const NIP65_FETCH_TIMEOUT_MS = 2500;
+const MAX_NIP65_RELAYS = 12;
 
 const DEFAULT_RELAYS = [
   "wss://relay.ditto.pub",
@@ -52,6 +54,12 @@ const DEFAULT_RELAYS = [
   "wss://relay.cyberguy.fyi",
   "wss://nostr.bitcoiner.social",
 ];
+
+function normalizeRelayUrl(raw: string): string | null {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed.startsWith('wss://') && !trimmed.startsWith('ws://')) return null;
+  return trimmed;
+}
 
 function ensureMapRef<K, V>(refObj: { current: Map<K, V> | null | undefined } | null | undefined): Map<K, V> {
   if (refObj && typeof refObj === 'object') {
@@ -124,6 +132,133 @@ function decodeNeventDetails(input: string): { id: string; relays: string[]; aut
     return { id: trimmed.toLowerCase(), relays: [], author: '' };
   }
   return { id: '', relays: [], author: '' };
+}
+
+function extractNip65RelayUrls(ev: any): string[] {
+  if (!ev || !Array.isArray(ev.tags)) return [];
+  const urls: string[] = [];
+  for (const tag of ev.tags) {
+    if (!Array.isArray(tag) || tag[0] !== 'r' || typeof tag[1] !== 'string') continue;
+    const marker = typeof tag[2] === 'string' ? tag[2].trim().toLowerCase() : '';
+    if (marker === 'read') continue;
+    const normalized = normalizeRelayUrl(tag[1]);
+    if (normalized && !urls.includes(normalized)) {
+      urls.push(normalized);
+      if (urls.length >= MAX_NIP65_RELAYS) break;
+    }
+  }
+  return urls;
+}
+
+function fetchNip65Relays(
+  authorPubkey: string,
+  seedRelays: string[],
+  isCancelled: () => boolean
+): Promise<string[]> {
+  const normalizedAuthor = (authorPubkey || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normalizedAuthor) || isCancelled()) {
+    return Promise.resolve([]);
+  }
+
+  const relaysToQuery = Array.from(
+    new Set(
+      seedRelays
+        .map(normalizeRelayUrl)
+        .filter((u): u is string => Boolean(u))
+    )
+  );
+  if (relaysToQuery.length === 0) {
+    return Promise.resolve([]);
+  }
+
+  return new Promise<string[]>((resolve) => {
+    let settled = false;
+    let remaining = relaysToQuery.length;
+    let newestEvent: any = null;
+    const sockets: WebSocket[] = [];
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const ws of sockets) {
+        try {
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.close();
+          }
+        } catch {
+          // Safe close
+        }
+      }
+      resolve(newestEvent ? extractNip65RelayUrls(newestEvent) : []);
+    };
+
+    const onRelayDone = () => {
+      remaining -= 1;
+      if (remaining <= 0 || isCancelled()) {
+        finish();
+      }
+    };
+
+    const timer = setTimeout(finish, NIP65_FETCH_TIMEOUT_MS);
+    const subId = `nip65_${Math.random().toString(36).substring(2, 10)}`;
+
+    for (const url of relaysToQuery) {
+      if (isCancelled()) {
+        finish();
+        return;
+      }
+      try {
+        const ws = new WebSocket(url);
+        sockets.push(ws);
+        let relayFinished = false;
+        const doneOnce = () => {
+          if (relayFinished) return;
+          relayFinished = true;
+          onRelayDone();
+        };
+
+        ws.onopen = () => {
+          if (settled || isCancelled()) {
+            doneOnce();
+            return;
+          }
+          try {
+            ws.send(JSON.stringify(["REQ", subId, { kinds: [10002], authors: [normalizedAuthor], limit: 1 }]));
+          } catch {
+            doneOnce();
+          }
+        };
+
+        ws.onmessage = (event) => {
+          if (settled || isCancelled()) return;
+          try {
+            const msg = JSON.parse(event.data);
+            if (!Array.isArray(msg)) return;
+            if (msg[0] === 'EVENT' && msg[1] === subId && msg[2]) {
+              const ev = msg[2];
+              if (
+                ev.kind === 10002 &&
+                typeof ev.created_at === 'number' &&
+                (!newestEvent || ev.created_at > newestEvent.created_at)
+              ) {
+                newestEvent = ev;
+              }
+            } else if (msg[0] === 'EOSE' && msg[1] === subId) {
+              doneOnce();
+            }
+          } catch {
+            // Ignore malformed relay frame
+          }
+        };
+
+        ws.onerror = () => doneOnce();
+        ws.onclose = () => doneOnce();
+      } catch {
+        doneOnce();
+      }
+    }
+  });
 }
 
 function parseNonNegativeInt(raw: string, fallback: number): number {
@@ -462,6 +597,7 @@ export default function App() {
 
   // WebSocket & block-state refs
   const stopRelayConnectionsRef = useRef<(() => void) | null>(null);
+  const addRelayToPoolRef = useRef<((relayUrl: string) => void) | null>(null);
   const bidsRef = useRef<Bid[]>([]);
   const rawThreadEventsRef = useRef(new Map());
   const simulatedBidsRef = useRef<Bid[]>([]);
@@ -532,8 +668,8 @@ export default function App() {
       const normalizedRelays = Array.from(
         new Set(
           [...primary.relays, ...secondary.relays, ...DEFAULT_RELAYS]
-            .map(u => u.trim().replace(/\/+$/, ''))
-            .filter(u => u.startsWith('wss://') || u.startsWith('ws://'))
+            .map(normalizeRelayUrl)
+            .filter((u): u is string => Boolean(u))
         )
       );
 
@@ -918,6 +1054,8 @@ export default function App() {
     : liveResolution.winner;
   const connectedRelays = relaysStatus.filter(r => r.connected);
 
+  const relaySessionKey = `${decodedEventId}|${anchorEventId}|${authorPubkey}`;
+
   // Connect to Relays WebSocket with jittered backoff, watchdog, tab wake-up, and batched ID walking
   useEffect(() => {
     if (!decodedEventId || decodedRelays.length === 0) return;
@@ -934,6 +1072,7 @@ export default function App() {
     }
 
     const sockets = new Map<string, WebSocket>();
+    const activeRelayUrls = new Set<string>();
     const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
     const reconnectAttempts = new Map<string, number>();
     let stopped = false;
@@ -1000,6 +1139,7 @@ export default function App() {
         }
       });
       sockets.clear();
+      activeRelayUrls.clear();
       setIsListening(false);
       setRelaysStatus(prev => prev.map(r => ({ ...r, connected: false })));
     };
@@ -1236,9 +1376,23 @@ export default function App() {
       reconnectTimers.set(relayUrl, timer);
     };
 
+    const addRelayToPool = (rawUrl: string) => {
+      if (!canKeepReconnecting()) return;
+      const normalized = normalizeRelayUrl(rawUrl);
+      if (!normalized || activeRelayUrls.has(normalized)) return;
+      activeRelayUrls.add(normalized);
+      setRelaysStatus(prev =>
+        prev.some(r => r.url === normalized)
+          ? prev
+          : [...prev, { url: normalized, connected: false, eoseReceived: false }]
+      );
+      connectRelay(normalized, false);
+    };
+    addRelayToPoolRef.current = addRelayToPool;
+
     const wakeUpAndAudit = () => {
       if (!canKeepReconnecting()) return;
-      decodedRelays.forEach(relayUrl => {
+      activeRelayUrls.forEach(relayUrl => {
         const ws = sockets.get(relayUrl);
         const isOpen = ws && ws.readyState === WebSocket.OPEN;
         const isConnecting = ws && ws.readyState === WebSocket.CONNECTING;
@@ -1273,12 +1427,12 @@ export default function App() {
     }
 
     decodedRelays.forEach(relayUrl => {
-      connectRelay(relayUrl, false);
+      addRelayToPool(relayUrl);
     });
 
     watchdogTimer = setInterval(() => {
       if (!canKeepReconnecting()) return;
-      decodedRelays.forEach(relayUrl => {
+      activeRelayUrls.forEach(relayUrl => {
         const ws = sockets.get(relayUrl);
         const isOpen = ws && ws.readyState === WebSocket.OPEN;
         const isConnecting = ws && ws.readyState === WebSocket.CONNECTING;
@@ -1306,8 +1460,35 @@ export default function App() {
       if (stopRelayConnectionsRef.current === stopConnections) {
         stopRelayConnectionsRef.current = null;
       }
+      if (addRelayToPoolRef.current === addRelayToPool) {
+        addRelayToPoolRef.current = null;
+      }
     };
-  }, [decodedEventId, anchorEventId, decodedRelays, authorPubkey, auctionFinalized]);
+  }, [relaySessionKey, auctionFinalized]);
+
+  // Discover NIP-65 (kind 10002) relays for the auctioneer and merge into the live pool
+  useEffect(() => {
+    if (!authorPubkey || liveCloseLockedRef.current || auctionFinalized) return;
+
+    let cancelled = false;
+    const seeds = Array.from(new Set([...decodedRelays, ...DEFAULT_RELAYS]));
+
+    fetchNip65Relays(authorPubkey, seeds, () => cancelled || liveCloseLockedRef.current || auctionFinalized)
+      .then((discovered) => {
+        if (cancelled || discovered.length === 0 || liveCloseLockedRef.current || auctionFinalized) return;
+        setDecodedRelays(prev => {
+          const merged = Array.from(new Set([...prev, ...discovered]));
+          return merged.length === prev.length ? prev : merged;
+        });
+        for (const url of discovered) {
+          addRelayToPoolRef.current?.(url);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [relaySessionKey, authorPubkey, auctionFinalized]);
 
   // Parse Nostr event content to extract bid amounts in satoshis across nested threads
   const parseAndAddBid = (ev: any, relayUrl: string, seenSet?: Set<string>) => {
