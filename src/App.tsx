@@ -4,10 +4,10 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { 
-  Zap, Radio, Terminal, Clock, Award, 
-  ExternalLink, Copy, Check, RefreshCw, AlertCircle, 
-  Settings2, CheckCircle2, ShieldAlert, Bell
+import {
+  Zap, Radio, Terminal, Clock, Award,
+  ExternalLink, Copy, Check, RefreshCw, AlertCircle,
+  Settings2, CheckCircle2, ShieldAlert, Bell, Download
 } from 'lucide-react';
 import { nip19 } from 'nostr-tools';
 import bitcoinSoundUrl from '../src/TheButterZone-NostrAuction.wav';
@@ -54,6 +54,919 @@ const DEFAULT_RELAYS = [
   "wss://relay.cyberguy.fyi",
   "wss://nostr.bitcoiner.social",
 ];
+
+const WITNESS_SCRIPT_BODY = `"""
+NostrAuction lightweight zero-dependency stdlib terminal witness.
+
+1. Monitors wss://mempool.space/api/v1/ws (with REST fallback & monotonic height guard).
+2. Runs short-lived REQ/EOSE backfill sweeps across DEFAULT_RELAYS + NIP-65 kind 10002 relays.
+3. Appends every seen bid event to a JSONL witness log and prints only newly seen bids.
+4. On closing block, runs one final sweep, fetches the closing block timestamp, and locks winner/tie.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import urlparse
+
+BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+BECH32_GEN = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
+
+NON_BID_CONTEXT_WORDS = {
+    "block", "blocks", "height", "hash", "id", "ids",
+    "note", "notes", "event", "events", "nevent", "note1", "npub", "npub1", "naddr", "nprofile",
+    "tx", "txid", "year", "yr", "epoch", "version", "ver", "port", "channel",
+}
+UNIT_WORDS = {"btc", "sats", "sat", "satoshis", "satoshi", "k", "m"}
+
+
+@dataclass(frozen=True)
+class Bid:
+    id: str
+    pubkey: str
+    content: str
+    amount_sats: int
+    created_at: int
+    relay_url: str
+
+
+def normalize_relay_url(raw: str) -> Optional[str]:
+    trimmed = (raw or "").strip().rstrip("/")
+    if not (trimmed.startswith("wss://") or trimmed.startswith("ws://")):
+        return None
+    return trimmed
+
+
+def _bech32_polymod(values: List[int]) -> int:
+    chk = 1
+    for v in values:
+        top = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ v
+        for i in range(5):
+            if (top >> i) & 1:
+                chk ^= BECH32_GEN[i]
+    return chk
+
+
+def _bech32_hrp_expand(hrp: str) -> List[int]:
+    return [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp]
+
+
+def bech32_decode(bech: str) -> Tuple[Optional[str], Optional[List[int]]]:
+    if any(ord(x) < 33 or ord(x) > 126 for x in bech):
+        return None, None
+    if bech.lower() != bech and bech.upper() != bech:
+        return None, None
+    bech = bech.lower()
+    pos = bech.rfind("1")
+    if pos < 1 or pos + 7 > len(bech):
+        return None, None
+    hrp = bech[:pos]
+    data = []
+    for ch in bech[pos + 1:]:
+        idx = BECH32_CHARSET.find(ch)
+        if idx == -1:
+            return None, None
+        data.append(idx)
+    if _bech32_polymod(_bech32_hrp_expand(hrp) + data) != 1:
+        return None, None
+    return hrp, data[:-6]
+
+
+def _convert_bits(data: List[int], from_bits: int, to_bits: int, pad: bool = False) -> Optional[List[int]]:
+    acc = 0
+    bits = 0
+    ret: List[int] = []
+    maxv = (1 << to_bits) - 1
+    for value in data:
+        if value < 0 or (value >> from_bits):
+            return None
+        acc = (acc << from_bits) | value
+        bits += from_bits
+        while bits >= to_bits:
+            bits -= to_bits
+            ret.append((acc >> bits) & maxv)
+    if pad:
+        if bits:
+            ret.append((acc << (to_bits - bits)) & maxv)
+    elif bits >= from_bits or ((acc << (to_bits - bits)) & maxv):
+        return None
+    return ret
+
+
+def npub_encode(hex_pubkey: str) -> str:
+    raw = bytes.fromhex(hex_pubkey.lower())
+    data = _convert_bits(list(raw), 8, 5, pad=True) or []
+    chk = _bech32_polymod(_bech32_hrp_expand("npub") + data + [0, 0, 0, 0, 0, 0]) ^ 1
+    checksum = [(chk >> (5 * (5 - i))) & 31 for i in range(6)]
+    return "npub1" + "".join(BECH32_CHARSET[d] for d in data + checksum)
+
+
+def decode_nevent_details(raw_input: str) -> Dict[str, object]:
+    trimmed = (raw_input or "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{64}", trimmed):
+        return {"id": trimmed.lower(), "relays": [], "author": ""}
+    if trimmed.startswith(("nevent1", "note1")):
+        hrp, data = bech32_decode(trimmed)
+        if hrp and data is not None:
+            payload = bytes(_convert_bits(data, 5, 8, pad=False) or [])
+            if hrp == "note" and len(payload) == 32:
+                return {"id": payload.hex(), "relays": [], "author": ""}
+            if hrp == "nevent":
+                event_id = ""
+                author = ""
+                relays: List[str] = []
+                idx = 0
+                while idx + 2 <= len(payload):
+                    tlv_type = payload[idx]
+                    tlv_len = payload[idx + 1]
+                    idx += 2
+                    val = payload[idx:idx + tlv_len]
+                    idx += tlv_len
+                    if len(val) != tlv_len:
+                        break
+                    if tlv_type == 0 and tlv_len == 32:
+                        event_id = val.hex()
+                    elif tlv_type == 1:
+                        relay_url = normalize_relay_url(val.decode("utf-8", errors="ignore"))
+                        if relay_url:
+                            relays.append(relay_url)
+                    elif tlv_type == 2 and tlv_len == 32:
+                        author = val.hex()
+                return {"id": event_id, "relays": relays, "author": author}
+    return {"id": "", "relays": [], "author": ""}
+
+
+class StdlibWebSocket:
+    def __init__(self, url: str, timeout: float = 8.0) -> None:
+        self.url = url
+        self.timeout = timeout
+        self.sock: Optional[socket.socket] = None
+        self.closed = False
+        self._lock = threading.Lock()
+
+    def connect(self) -> None:
+        parsed = urlparse(self.url)
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"Invalid WebSocket URL: {self.url}")
+        is_tls = parsed.scheme == "wss"
+        port = parsed.port or (443 if is_tls else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        raw_sock = socket.create_connection((host, port), timeout=self.timeout)
+        if is_tls:
+            ctx = ssl.create_default_context()
+            self.sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        else:
+            self.sock = raw_sock
+        self.sock.settimeout(self.timeout)
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\\r\\n"
+            f"Host: {host}:{port}\\r\\n"
+            "Upgrade: websocket\\r\\n"
+            "Connection: Upgrade\\r\\n"
+            f"Sec-WebSocket-Key: {key}\\r\\n"
+            "Sec-WebSocket-Version: 13\\r\\n\\r\\n"
+        ).encode("ascii")
+        self.sock.sendall(req)
+
+        buf = b""
+        while b"\\r\\n\\r\\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError(f"Handshake EOF from {self.url}")
+            buf += chunk
+        status_line = buf.split(b"\\r\\n\\r\\n", 1)[0].decode("latin1").splitlines()[0]
+        if " 101 " not in status_line:
+            raise ConnectionError(f"Handshake failed for {self.url}: {status_line}")
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self.closed or not self.sock:
+            return
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        with self._lock:
+            if not self.closed and self.sock:
+                self.sock.sendall(bytes(header) + masked)
+
+    def send_json(self, obj: object) -> None:
+        self._send_frame(0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+    def _recv_exact(self, n: int) -> Optional[bytes]:
+        assert self.sock is not None
+        out = bytearray()
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            if not chunk:
+                return None
+            out.extend(chunk)
+        return bytes(out)
+
+    def recv_text(self) -> Optional[str]:
+        fragments: List[bytes] = []
+        while True:
+            if self.closed or not self.sock:
+                return None
+            try:
+                hdr = self._recv_exact(2)
+            except socket.timeout:
+                return None
+            except OSError:
+                return None
+            if not hdr:
+                return None
+
+            fin = bool(hdr[0] & 0x80)
+            opcode = hdr[0] & 0x0F
+            masked = bool(hdr[1] & 0x80)
+            length = hdr[1] & 0x7F
+
+            if length == 126:
+                ext = self._recv_exact(2)
+                if not ext:
+                    return None
+                length = struct.unpack("!H", ext)[0]
+            elif length == 127:
+                ext = self._recv_exact(8)
+                if not ext:
+                    return None
+                length = struct.unpack("!Q", ext)[0]
+
+            mask_key = self._recv_exact(4) if masked else None
+            if masked and not mask_key:
+                return None
+            payload = self._recv_exact(length) if length > 0 else b""
+            if length > 0 and payload is None:
+                return None
+            if masked and mask_key:
+                payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+
+            if opcode == 0x8:
+                try:
+                    self._send_frame(0x8, b"")
+                except OSError:
+                    pass
+                return None
+            if opcode == 0x9:
+                try:
+                    self._send_frame(0xA, payload)
+                except OSError:
+                    pass
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x0):
+                fragments.append(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        with self._lock:
+            self.closed = True
+            if self.sock:
+                try:
+                    self._send_frame(0x8, b"")
+                except OSError:
+                    pass
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+
+
+def parse_decimal_with_mixed_separators(raw: str) -> Optional[float]:
+    cleaned = re.sub(r"\\s+", "", (raw or "").strip())
+    if not cleaned:
+        return None
+    has_comma = "," in cleaned
+    has_dot = "." in cleaned
+    normalized = cleaned
+    if has_comma and has_dot:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            normalized = cleaned.replace(".", "").replace(",", ".")
+        else:
+            normalized = cleaned.replace(",", "")
+    elif has_comma:
+        parts = cleaned.split(",")
+        if len(parts) == 2 and 1 <= len(parts[1]) <= 2 and len(parts[0]) <= 3:
+            normalized = f"{parts[0]}.{parts[1]}"
+        elif re.fullmatch(r"\\d{1,3}(?:,\\d{3})+", cleaned):
+            normalized = cleaned.replace(",", "")
+        else:
+            normalized = cleaned.replace(",", ".")
+    elif has_dot:
+        if re.fullmatch(r"\\d{1,3}(?:\\.\\d{3})+", cleaned):
+            normalized = cleaned.replace(".", "")
+    try:
+        val = float(normalized)
+    except ValueError:
+        return None
+    return val if (val == val and abs(val) != float("inf")) else None
+
+
+def parse_bid_token_to_sats(raw_num: str, unit: str) -> Optional[int]:
+    if not raw_num or raw_num.startswith("+"):
+        return None
+    if unit == "btc":
+        btc = parse_decimal_with_mixed_separators(raw_num)
+        if btc is None or not (0 < btc < 21_000_000):
+            return None
+        return round(btc * 100_000_000)
+    if unit in {"sats", "sat", "satoshi", "satoshis"}:
+        sats = parse_decimal_with_mixed_separators(raw_num)
+        if sats is None or sats <= 0 or not sats.is_integer():
+            return None
+        return int(sats)
+    if unit in {"k", "m"}:
+        mult = 1_000_000 if unit == "m" else 1_000
+        num = parse_decimal_with_mixed_separators(raw_num)
+        if num is None or not (num > 0):
+            return None
+        return round(num * mult)
+
+    trimmed = raw_num.strip()
+    if re.fullmatch(r"\\d{1,3}(?:,\\d{3})+", trimmed):
+        return int(trimmed.replace(",", ""))
+    if re.fullmatch(r"\\d{1,3}(?:\\.\\d{3})+", trimmed):
+        return int(trimmed.replace(".", ""))
+    if "," not in trimmed and "." not in trimmed:
+        val = int(trimmed, 10)
+        return val if val >= 0 else None
+    dec = parse_decimal_with_mixed_separators(trimmed)
+    if dec is not None and 0 < dec < 1:
+        return round(dec * 100_000_000)
+    return None
+
+
+def is_non_bid_context(text: str, start: int, end: int, raw_token: str) -> bool:
+    if raw_token.startswith("+") or any(c in raw_token for c in (" ", "_", "'")):
+        return True
+    before = text[:start]
+    after = text[end:]
+    if before.endswith("#") or re.search(r"[a-z0-9]$", before):
+        return True
+    glued_after = re.match(r"^([a-z]+)", after)
+    if glued_after and glued_after.group(1) not in UNIT_WORDS:
+        return True
+    prev_word = re.search(r"([a-z0-9]+)\\s*[:=#-]?\\s*$", before)
+    if prev_word and prev_word.group(1) in NON_BID_CONTEXT_WORDS:
+        return True
+    next_word = re.match(r"^\\s*[:=#-]?\\s*([a-z0-9]+)", after)
+    if next_word and next_word.group(1) in NON_BID_CONTEXT_WORDS and next_word.group(1) not in UNIT_WORDS:
+        return True
+    return False
+
+
+def extract_sats_from_text(text: str, starting_bid_sats: int = 0) -> Optional[int]:
+    if not text:
+        return None
+    sanitized = text.lower()
+    sanitized = re.sub(r"https?://\\S+", " ", sanitized)
+    sanitized = re.sub(r"\\b(?:nevent1|note1|npub1|nprofile1|naddr1)[023456789acdefghjklmnpqrstuvwxyz]+\\b", " ", sanitized)
+    sanitized = re.sub(r"\\b[0-9a-f]{16,}\\b", " ", sanitized)
+
+    candidates: List[int] = []
+    pattern = re.compile(r"([+]?\\d+(?:[.,]\\d+)*)\\s*(btc|satoshis?|sats?|k|m)?(?![a-z0-9_])")
+    for m in pattern.finditer(sanitized):
+        raw_num = m.group(1)
+        unit = m.group(2) or ""
+        if is_non_bid_context(sanitized, m.start(), m.end(), raw_num):
+            continue
+        amt = parse_bid_token_to_sats(raw_num, unit)
+        if amt is not None:
+            candidates.append(amt)
+
+    qualifying = [a for a in candidates if a >= starting_bid_sats]
+    return max(qualifying) if qualifying else None
+
+
+def resolve_top_bids(
+    candidates: Iterable[Bid],
+    starting_bid_sats: int,
+    max_created_at: Optional[int] = None,
+) -> Tuple[Optional[Bid], List[Bid], Optional[int]]:
+    qualifying = [
+        b for b in candidates
+        if b.amount_sats >= starting_bid_sats
+        and (max_created_at is None or b.created_at <= max_created_at)
+    ]
+    if not qualifying:
+        return None, [], None
+    max_amount = max(b.amount_sats for b in qualifying)
+    at_max = [b for b in qualifying if b.amount_sats == max_amount]
+
+    best_by_pubkey: Dict[str, Bid] = {}
+    for b in at_max:
+        key = b.pubkey.strip().lower() or b.id
+        existing = best_by_pubkey.get(key)
+        if (
+            existing is None
+            or b.created_at < existing.created_at
+            or (b.created_at == existing.created_at and b.id < existing.id)
+        ):
+            best_by_pubkey[key] = b
+
+    distinct = sorted(best_by_pubkey.values(), key=lambda b: (b.created_at, b.id))
+    if len(distinct) > 1:
+        return None, distinct, max_amount
+    return distinct[0], [], max_amount
+
+
+def http_get_text(url: str, timeout: float = 10.0) -> Optional[str]:
+    req = urllib.request.Request(url, headers={"User-Agent": "NostrAuction-Witness/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace").strip()
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+
+
+def fetch_block_timestamp(height: int) -> Optional[int]:
+    block_hash = http_get_text(f"https://mempool.space/api/block-height/{height}")
+    if not block_hash:
+        return None
+    raw = http_get_text(f"https://mempool.space/api/block/{block_hash}")
+    if not raw:
+        return None
+    try:
+        ts = json.loads(raw).get("timestamp")
+        return int(ts) if isinstance(ts, (int, float)) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def fetch_nip65_relays(author_pubkey: str, seed_relays: List[str], timeout: float = 3.0) -> List[str]:
+    author = (author_pubkey or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", author) or not seed_relays:
+        return []
+
+    lock = threading.Lock()
+    newest: Optional[dict] = None
+    done = threading.Event()
+    remaining = len(seed_relays)
+
+    def query_relay(url: str) -> None:
+        nonlocal newest, remaining
+        sub_id = f"nip65_{os.urandom(4).hex()}"
+        ws = StdlibWebSocket(url, timeout=timeout)
+        try:
+            ws.connect()
+            ws.send_json(["REQ", sub_id, {"kinds": [10002], "authors": [author], "limit": 1}])
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and not done.is_set():
+                msg = ws.recv_text()
+                if msg is None:
+                    continue
+                try:
+                    data = json.loads(msg)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(data, list) or len(data) < 2:
+                    continue
+                if data[0] == "EVENT" and data[1] == sub_id and len(data) >= 3 and isinstance(data[2], dict):
+                    ev = data[2]
+                    if ev.get("kind") == 10002 and isinstance(ev.get("created_at"), int):
+                        with lock:
+                            if newest is None or ev["created_at"] > newest["created_at"]:
+                                newest = ev
+                elif data[0] == "EOSE" and data[1] == sub_id:
+                    break
+        except Exception:
+            pass
+        finally:
+            ws.close()
+            with lock:
+                remaining -= 1
+                if remaining <= 0:
+                    done.set()
+
+    for url in seed_relays:
+        threading.Thread(target=query_relay, args=(url,), daemon=True).start()
+
+    done.wait(timeout=timeout)
+    if not newest or not isinstance(newest.get("tags"), list):
+        return []
+
+    discovered: List[str] = []
+    for tag in newest["tags"]:
+        if not isinstance(tag, list) or len(tag) < 2 or tag[0] != "r":
+            continue
+        marker = str(tag[2]).strip().lower() if len(tag) >= 3 and tag[2] else ""
+        if marker == "read":
+            continue
+        norm = normalize_relay_url(str(tag[1]))
+        if norm and norm not in discovered:
+            discovered.append(norm)
+            if len(discovered) >= 12:
+                break
+    return discovered
+
+
+def _chunked(items: List[str], size: int) -> Iterable[List[str]]:
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def run_backfill_sweep(
+    relays: List[str],
+    root_ids: Set[str],
+    author_pubkey: str,
+    starting_bid: int,
+    on_event: callable,
+    per_relay_timeout: float = 4.0,
+    max_hops: int = 12,
+    chunk_size: int = 80,
+    max_seconds: float = 45.0,
+) -> None:
+    visited_targets: Set[str] = {x.lower() for x in root_ids if x}
+    frontier: Set[str] = set(visited_targets)
+    pending_by_parent: Dict[str, List[Tuple[dict, str]]] = {}
+    accepted_ids: Set[str] = set(visited_targets)
+    lock = threading.Lock()
+    sweep_start = time.monotonic()
+
+    def attach_and_emit(ev: dict, relay_url: str, next_frontier: Set[str]) -> None:
+        ev_id = str(ev.get("id", "")).lower()
+        if not ev_id:
+            return
+        tags = ev.get("tags") if isinstance(ev.get("tags"), list) else []
+        refs = [
+            str(t[1]).lower()
+            for t in tags
+            if isinstance(t, list) and len(t) >= 2 and t[0] in ("e", "E") and t[1]
+        ]
+        accepted_ids.add(ev_id)
+        on_event(ev, relay_url)
+
+        for r in [ev_id] + refs:
+            if r and r not in visited_targets:
+                next_frontier.add(r)
+
+        queued = pending_by_parent.pop(ev_id, None)
+        if queued:
+            for child_ev, child_relay in queued:
+                attach_and_emit(child_ev, child_relay, next_frontier)
+
+    hop = 0
+    while frontier and hop < max_hops and (time.monotonic() - sweep_start) < max_seconds:
+        hop += 1
+        targets = sorted(frontier)
+        frontier.clear()
+        visited_targets.update(targets)
+        next_frontier: Set[str] = set()
+        include_author = hop == 1 and bool(author_pubkey)
+
+        def sweep_relay(url: str, batch_targets: List[str], with_author: bool) -> None:
+            sub_token = os.urandom(3).hex()
+            ws = StdlibWebSocket(url, timeout=per_relay_timeout)
+            try:
+                ws.connect()
+                for idx, chunk in enumerate(_chunked(batch_targets, max(1, chunk_size))):
+                    ws.send_json(["REQ", f"e_{sub_token}_{idx}", {"kinds": [1, 1111], "#e": chunk, "limit": 500}])
+                    ws.send_json(["REQ", f"E_{sub_token}_{idx}", {"kinds": [1, 1111], "#E": chunk, "limit": 500}])
+                if with_author and author_pubkey:
+                    ws.send_json(["REQ", f"a_{sub_token}", {"kinds": [1, 1111], "authors": [author_pubkey], "limit": 250}])
+
+                deadline = min(time.monotonic() + per_relay_timeout, sweep_start + max_seconds)
+                while time.monotonic() < deadline:
+                    raw = ws.recv_text()
+                    if raw is None:
+                        continue
+                    try:
+                        data = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(data, list) or len(data) < 2:
+                        continue
+                    if data[0] == "EOSE" and data[1] == f"a_{sub_token}":
+                        continue
+                    if data[0] == "EOSE":
+                        break
+                    if data[0] == "EVENT" and len(data) >= 3 and isinstance(data[2], dict):
+                        ev = data[2]
+                        ev_id = str(ev.get("id", "")).lower()
+                        if not ev_id:
+                            continue
+                        tags = ev.get("tags") if isinstance(ev.get("tags"), list) else []
+                        refs = [
+                            str(t[1]).lower()
+                            for t in tags
+                            if isinstance(t, list) and len(t) >= 2 and t[0] in ("e", "E") and t[1]
+                        ]
+                        with lock:
+                            belongs = ev_id in accepted_ids or any(r in accepted_ids for r in refs)
+                            if belongs:
+                                attach_and_emit(ev, url, next_frontier)
+                            elif refs:
+                                for r in refs:
+                                    bucket = pending_by_parent.setdefault(r, [])
+                                    if not any(existing_ev.get("id", "").lower() == ev_id for existing_ev, _ in bucket):
+                                        bucket.append((ev, url))
+            except Exception:
+                pass
+            finally:
+                ws.close()
+
+        threads = [
+            threading.Thread(target=sweep_relay, args=(url, targets, include_author), daemon=True)
+            for url in relays
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            remaining_budget = max(0.1, (sweep_start + max_seconds) - time.monotonic())
+            t.join(timeout=min(per_relay_timeout + 1.0, remaining_budget))
+
+        frontier = next_frontier
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="NostrAuction lightweight stdlib witness")
+    parser.add_argument("--nevent", default=DEFAULT_NEVENT, help="Auction nevent, note1, or 64-hex event ID")
+    parser.add_argument("--anchor", default="", help="Optional secondary anchor nevent/note/ID")
+    parser.add_argument("--start", type=int, default=DEFAULT_STARTING_BID, help="Starting bid in sats")
+    parser.add_argument("--block", type=int, default=DEFAULT_TARGET_BLOCK, help="Closing block height")
+    parser.add_argument("--poll-seconds", type=int, default=120, help="Periodic backfill sweep interval (0 = startup & close only)")
+    parser.add_argument("--log", default="nostrauction_bids.jsonl", help="Append-only JSONL witness log path")
+    parser.add_argument("--relay", action="append", default=[], help="Additional relay URL (repeatable)")
+    parser.add_argument("--no-nip65", action="store_true", help="Skip NIP-65 kind 10002 discovery")
+    parser.add_argument("--max-hops", type=int, default=12, help="Max reply-chain hops per backfill sweep")
+    parser.add_argument("--sweep-budget", type=float, default=45.0, help="Max seconds per backfill sweep")
+    parser.add_argument("--no-bell", action="store_true", help="Disable terminal bell on closing block")
+    args = parser.parse_args()
+
+    primary = decode_nevent_details(args.nevent)
+    secondary = decode_nevent_details(args.anchor) if args.anchor.strip() else {"id": "", "relays": [], "author": ""}
+    root_ids: Set[str] = {x for x in (primary["id"], secondary["id"]) if isinstance(x, str) and x}
+    if not root_ids:
+        print("ERROR: Could not decode a valid event ID from --nevent", file=sys.stderr)
+        return 2
+
+    author_pubkey = str(primary["author"] or secondary["author"] or "").lower()
+    seed_relays: List[str] = []
+    for u in list(primary["relays"]) + list(secondary["relays"]) + list(args.relay) + DEFAULT_RELAYS:
+        norm = normalize_relay_url(str(u))
+        if norm and norm not in seed_relays:
+            seed_relays.append(norm)
+
+    nip65_relays: List[str] = []
+    if not args.no_nip65 and author_pubkey:
+        print(f"[nip65] Querying kind 10002 for {author_pubkey[:12]}...")
+        nip65_relays = fetch_nip65_relays(author_pubkey, seed_relays)
+        if nip65_relays:
+            print(f"[nip65] Discovered {len(nip65_relays)} relays: {', '.join(nip65_relays)}")
+
+    relays = list(dict.fromkeys(seed_relays + nip65_relays))
+
+    state_lock = threading.Lock()
+    stop_event = threading.Event()
+    locked_event = threading.Event()
+
+    bids_by_id: Dict[str, Bid] = {}
+    seen_event_ids: Set[str] = set()
+    best_height: Optional[int] = None
+
+    tip_str = http_get_text("https://mempool.space/api/blocks/tip/height")
+    if tip_str and tip_str.isdigit():
+        best_height = int(tip_str)
+    was_live_before_close = best_height is None or best_height < args.block
+
+    print(f"[auction] roots={sorted(root_ids)} start={args.start:,} sats closing_block={args.block:,}")
+    print(f"[auction] tip={best_height} was_live_before_close={was_live_before_close} relays={len(relays)} log={args.log}")
+
+    def record_event(ev: dict, relay_url: str, announce_new: bool = True) -> None:
+        ev_id = str(ev.get("id", "")).lower()
+        pubkey = str(ev.get("pubkey", "")).lower()
+        content = ev.get("content")
+        created_at = ev.get("created_at")
+        if not ev_id or ev_id in root_ids or not pubkey or not isinstance(content, str) or not isinstance(created_at, int):
+            return
+
+        amount = extract_sats_from_text(content, args.start)
+        if amount is None:
+            return
+
+        bid = Bid(
+            id=ev_id,
+            pubkey=pubkey,
+            content=content,
+            amount_sats=amount,
+            created_at=created_at,
+            relay_url=relay_url,
+        )
+
+        with state_lock:
+            is_new = ev_id not in seen_event_ids
+            seen_event_ids.add(ev_id)
+            if ev_id not in bids_by_id or bid.created_at < bids_by_id[ev_id].created_at:
+                bids_by_id[ev_id] = bid
+            if is_new:
+                log_dir = os.path.dirname(args.log)
+                if log_dir:
+                    os.makedirs(log_dir, exist_ok=True)
+                with open(args.log, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "witnessed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "relay": relay_url,
+                        "bid": {
+                            "id": bid.id,
+                            "pubkey": bid.pubkey,
+                            "amount_sats": bid.amount_sats,
+                            "created_at": bid.created_at,
+                            "content": bid.content,
+                        },
+                    }) + "\\n")
+                if announce_new:
+                    print(f"[bid] {amount:>12,} sats | {npub_encode(pubkey)[:16]}... | {relay_url} | {content[:80]!r}", flush=True)
+
+    def lock_auction(height: int, observed_ts: Optional[int]) -> None:
+        if locked_event.is_set():
+            return
+        locked_event.set()
+        witnessed_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        print(f"\\n[close] Block {height:,} reached — running final backfill sweep across {len(relays)} relays...", flush=True)
+        run_backfill_sweep(relays, root_ids, author_pubkey, args.start, lambda ev, u: record_event(ev, u, announce_new=True), max_hops=args.max_hops, max_seconds=args.sweep_budget)
+
+        ts = observed_ts if observed_ts is not None else fetch_block_timestamp(height)
+        with state_lock:
+            snapshot = list(bids_by_id.values())
+
+        winner, tied, top_amt = resolve_top_bids(snapshot, args.start, ts)
+        print("=" * 64)
+        print(f"LOCKED AT BLOCK {height:,} (target {args.block:,})")
+        if ts is not None:
+            print(f"Block timestamp: {ts} ({time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(ts))})")
+        print(f"Witnessed arrival: {witnessed_iso}")
+        if not was_live_before_close:
+            print("WARNING: Closing block was already at/above tip at startup (not live-witnessed).")
+        if tied and top_amt is not None:
+            print(f"RESULT: TIE at {top_amt:,} sats ({len(tied)} bidders)")
+            for i, b in enumerate(tied, 1):
+                print(f"  {i}. {npub_encode(b.pubkey)} (note {b.id[:16]}...)")
+        elif winner:
+            print(f"RESULT: WINNER {npub_encode(winner.pubkey)} — {winner.amount_sats:,} sats (note {winner.id[:16]}...)")
+        else:
+            print("RESULT: No qualifying bids.")
+        print("=" * 64, flush=True)
+        if not args.no_bell:
+            sys.stdout.write("\\a")
+            sys.stdout.flush()
+        stop_event.set()
+
+    print("[backfill] Loading existing bids across relays...", flush=True)
+    run_backfill_sweep(relays, root_ids, author_pubkey, args.start, lambda ev, u: record_event(ev, u, announce_new=True), max_hops=args.max_hops, max_seconds=args.sweep_budget)
+
+    if best_height is not None and best_height >= args.block:
+        lock_auction(best_height, None)
+        return 0
+
+    active_mempool_ws: List[StdlibWebSocket] = []
+
+    def mempool_worker() -> None:
+        nonlocal best_height
+        backoff = 1.0
+        while not stop_event.is_set() and not locked_event.is_set():
+            ws = StdlibWebSocket("wss://mempool.space/api/v1/ws", timeout=15.0)
+            try:
+                ws.connect()
+                active_mempool_ws[:] = [ws]
+                backoff = 1.0
+                ws.send_json({"action": "want", "data": ["blocks"]})
+                while not stop_event.is_set() and not locked_event.is_set():
+                    raw = ws.recv_text()
+                    if raw is None:
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    block_obj = None
+                    if isinstance(msg, dict):
+                        if isinstance(msg.get("block"), dict):
+                            block_obj = msg["block"]
+                        elif isinstance(msg.get("blocks"), list) and msg["blocks"] and isinstance(msg["blocks"][0], dict):
+                            block_obj = msg["blocks"][0]
+                    if block_obj and isinstance(block_obj.get("height"), int):
+                        h = block_obj["height"]
+                        ts = block_obj.get("timestamp")
+                        with state_lock:
+                            if best_height is not None and h <= best_height:
+                                continue
+                            best_height = h
+                        print(f"[mempool-ws] new tip {h:,}", flush=True)
+                        if h >= args.block:
+                            lock_auction(h, int(ts) if isinstance(ts, (int, float)) else None)
+                            return
+            except Exception:
+                tip = http_get_text("https://mempool.space/api/blocks/tip/height")
+                if tip and tip.isdigit():
+                    h = int(tip)
+                    with state_lock:
+                        if best_height is None or h > best_height:
+                            best_height = h
+                    if h >= args.block:
+                        lock_auction(h, None)
+                        return
+            finally:
+                ws.close()
+                active_mempool_ws.clear()
+
+            if not stop_event.is_set() and not locked_event.is_set():
+                time.sleep(backoff)
+                backoff = min(backoff * 2.0, 30.0)
+
+    threading.Thread(target=mempool_worker, daemon=True).start()
+
+    try:
+        next_sweep = time.monotonic() + max(1, args.poll_seconds)
+        while not stop_event.is_set():
+            time.sleep(0.5)
+            if args.poll_seconds > 0 and not locked_event.is_set() and time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + args.poll_seconds
+                run_backfill_sweep(relays, root_ids, author_pubkey, args.start, lambda ev, u: record_event(ev, u, announce_new=True), max_hops=args.max_hops, max_seconds=args.sweep_budget)
+    except KeyboardInterrupt:
+        print("\\n[exit] Interrupted by user.")
+        stop_event.set()
+        for ws in list(active_mempool_ws):
+            ws.close()
+        return 130
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`;
+
+function shellQuote(raw: string): string {
+  return `'${String(raw).replace(/'/g, `'\\''`)}'`;
+}
+
+function buildWitnessScriptSource(params: {
+  nevent: string;
+  startingBid: number;
+  targetBlock: number;
+  relays: string[];
+}): string {
+  const safeRelays = Array.from(
+    new Set(
+      params.relays
+        .map(normalizeRelayUrl)
+        .filter((u): u is string => Boolean(u))
+    )
+  );
+  const relaysPython = safeRelays.map(r => `    ${JSON.stringify(r)},`).join('\n');
+  const header = [
+    '#!/usr/bin/env python3',
+    WITNESS_SCRIPT_BODY.replace(
+      'BECH32_CHARSET =',
+      [
+        `DEFAULT_NEVENT = ${JSON.stringify(params.nevent.trim())}`,
+        `DEFAULT_STARTING_BID = ${Math.max(0, Math.floor(params.startingBid))}`,
+        `DEFAULT_TARGET_BLOCK = ${Math.max(0, Math.floor(params.targetBlock))}`,
+        '',
+        'DEFAULT_RELAYS = [',
+        relaysPython,
+        ']',
+        '',
+        'BECH32_CHARSET =',
+      ].join('\n')
+    ),
+  ];
+  return header.join('\n');
+}
 
 function normalizeRelayUrl(raw: string): string | null {
   const trimmed = (raw || '').trim().replace(/\/+$/, '');
@@ -255,7 +1168,7 @@ function fetchNip65Relays(
         ws.onerror = () => doneOnce();
         ws.onclose = () => doneOnce();
       } catch {
-        doneOnce();
+        onRelayDone();
       }
     }
   });
@@ -524,9 +1437,16 @@ export default function App() {
   const [bids, setBids] = useState<Bid[]>([]);
   const [relaysStatus, setRelaysStatus] = useState<RelayStatus[]>([]);
   const [isListening, setIsListening] = useState<boolean>(false);
-  const [copiedLink, setCopiedLink] = useState<boolean>(false);
+const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [copiedAnnouncement, setCopiedAnnouncement] = useState<boolean>(false);
   const [showTesterModal, setShowTesterModal] = useState<boolean>(false);
+  const [modalTab, setModalTab] = useState<'config' | 'witness'>('config');
+  const [witnessPollSeconds, setWitnessPollSeconds] = useState<string>('120');
+  const [witnessLogPath, setWitnessLogPath] = useState<string>('nostrauction_bids.jsonl');
+  const [witnessNoBell, setWitnessNoBell] = useState<boolean>(false);
+  const [witnessNoNip65, setWitnessNoNip65] = useState<boolean>(false);
+  const [witnessMaxHops, setWitnessMaxHops] = useState<string>('12');
+  const [witnessSweepBudget, setWitnessSweepBudget] = useState<string>('45');
   const [finalizedWinner, setFinalizedWinner] = useState<Bid | null>(null);
   const [finalizedTiedWinners, setFinalizedTiedWinners] = useState<Bid[]>([]);
   const [winnerDisplayedAt, setWinnerDisplayedAt] = useState<string | null>(null);
@@ -1565,6 +2485,50 @@ export default function App() {
     setTimeout(() => setCopiedLink(false), 2500);
   };
 
+  const buildWitnessCommand = useCallback(() => {
+    const parts = ['python3 nostrauction_witness.py'];
+    if (anchorInput.trim()) {
+      parts.push(`--anchor ${shellQuote(anchorInput.trim())}`);
+    }
+    const poll = parseNonNegativeInt(witnessPollSeconds, 120);
+    if (poll !== 120) parts.push(`--poll-seconds ${poll}`);
+    const logFile = (witnessLogPath || 'nostrauction_bids.jsonl').trim() || 'nostrauction_bids.jsonl';
+    if (logFile !== 'nostrauction_bids.jsonl') parts.push(`--log ${shellQuote(logFile)}`);
+    const maxHops = parseNonNegativeInt(witnessMaxHops, 12);
+    if (maxHops > 0 && maxHops !== 12) parts.push(`--max-hops ${maxHops}`);
+    const budget = Number(witnessSweepBudget);
+    if (Number.isFinite(budget) && budget > 0 && budget !== 45) parts.push(`--sweep-budget ${budget}`);
+    if (witnessNoNip65) parts.push('--no-nip65');
+    if (witnessNoBell) parts.push('--no-bell');
+    return parts.join(' ');
+  }, [
+    anchorInput,
+    witnessLogPath,
+    witnessMaxHops,
+    witnessNoBell,
+    witnessNoNip65,
+    witnessPollSeconds,
+    witnessSweepBudget,
+  ]);
+
+  const downloadWitnessScript = useCallback(() => {
+    const source = buildWitnessScriptSource({
+      nevent: neventInput.trim() || DEFAULT_TEST_NEVENT,
+      startingBid: startingBidNum,
+      targetBlock: targetBlockNum,
+      relays: decodedRelays,
+    });
+    const blob = new Blob([source], { type: 'text/x-python;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'nostrauction_witness.py';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, [decodedRelays, neventInput, startingBidNum, targetBlockNum]);
+
   const formatBtc = (sats: number) => {
     return (sats / 100000000).toFixed(8) + " BTC";
   };
@@ -1700,13 +2664,15 @@ export default function App() {
   };
 
   const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const isPostCloseAudit = currentBlockHeight !== null && currentBlockHeight >= targetBlockNum;
+  const activeLogFile = (witnessLogPath || 'nostrauction_bids.jsonl').trim() || 'nostrauction_bids.jsonl';
 
   return (
     <div className="min-h-screen overflow-x-hidden bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-amber-500/30 selection:text-amber-200">
-      
+
       {/* Top Bar Contract (stacked on mobile, single row on desktop) */}
       <header className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 md:gap-8 px-4 sm:px-6 py-4 border-b border-slate-800/80 bg-slate-900/55 backdrop-blur-md sticky top-0 z-50">
-        
+
         {/* Left group: Logo/wordmark + mobile Configure Auction button directly underneath */}
         <div className="flex flex-col items-start gap-2.5 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -1796,7 +2762,10 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setShowTesterModal(true)}
+              onClick={() => {
+                setModalTab('config');
+                setShowTesterModal(true);
+              }}
               disabled={auctionFinalized && wasLiveBeforeClose}
               className="flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors shadow-lg shadow-amber-400/10 cursor-pointer"
             >
@@ -1825,9 +2794,12 @@ export default function App() {
           >
             {soundEnabled ? '🔔' : '🔕'}
           </button>
-          <button 
+          <button
             type="button"
-            onClick={() => setShowTesterModal(true)}
+            onClick={() => {
+              setModalTab('config');
+              setShowTesterModal(true);
+            }}
             disabled={auctionFinalized && wasLiveBeforeClose}
             className="flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors shadow-lg shadow-amber-400/10 whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -1867,7 +2839,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Tied Winners Notification Banner (only after exact block Unix timestamp is resolved) */}
+        {/* Tied Winners Notification Banner */}
         {auctionClosed && wasLiveBeforeClose && auctionFinalized && isTiedAtClose && tiedAmountSats !== null && (
           <div className="rounded-2xl bg-gradient-to-r from-amber-950/80 via-slate-900 to-orange-950/50 border border-amber-500/50 p-6 shadow-2xl relative overflow-hidden animate-fade-in">
             <div className="absolute -right-10 -bottom-10 w-60 h-60 bg-amber-500/10 rounded-full blur-3xl pointer-events-none"></div>
@@ -1928,7 +2900,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Single Winner / Auction Closed Notification Banner (only after exact block Unix timestamp is resolved) */}
+        {/* Single Winner / Auction Closed Notification Banner */}
         {auctionClosed && wasLiveBeforeClose && auctionFinalized && !isTiedAtClose && displayedWinner && (
           <div className="rounded-2xl bg-gradient-to-r from-emerald-950/80 via-slate-900 to-amber-950/50 border border-emerald-500/40 p-6 shadow-2xl relative overflow-hidden animate-fade-in">
             <div className="absolute -right-10 -bottom-10 w-60 h-60 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none"></div>
@@ -1975,9 +2947,9 @@ export default function App() {
                     </>
                   )}
                 </button>
-                <a 
-                  href={`https://njump.me/${encodeURIComponent(displayedWinner.id)}`} 
-                  target="_blank" 
+                <a
+                  href={`https://njump.me/${encodeURIComponent(displayedWinner.id)}`}
+                  target="_blank"
                   rel="noopener noreferrer"
                   className="flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl transition-colors shadow-lg shadow-emerald-600/20 whitespace-nowrap"
                 >
@@ -1990,11 +2962,11 @@ export default function App() {
 
         {/* Hero Section: Auction Overview & Status */}
         <section id="auction-hero" className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
-          
+
           {/* Left 2 Cols: Auction Details Card */}
           <div className="lg:col-span-2 rounded-2xl bg-slate-900/80 border border-slate-800/80 p-6 md:p-8 flex flex-col justify-between shadow-xl relative overflow-hidden">
             <div className="absolute top-0 right-0 w-96 h-96 bg-amber-500/5 rounded-full blur-3xl pointer-events-none"></div>
-            
+
             <div>
               <div className="flex items-center justify-between gap-4 mb-4">
                 <div className="flex items-center gap-2 text-xs font-medium text-slate-400 font-mono">
@@ -2011,7 +2983,7 @@ export default function App() {
               <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight mb-3">
                 Nostr Nsite Bitcoin Auction
               </h1>
-              
+
               <p className="text-sm text-slate-400 font-mono break-all bg-slate-950/60 p-3 rounded-xl border border-slate-800/60 mb-6">
                 {neventInput}
               </p>
@@ -2224,7 +3196,7 @@ export default function App() {
 
         {/* Bid Leaderboard & Relay Status Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 items-start">
-          
+
           {/* Left 2 Cols: Bids Ranked by Amount */}
           <section id="live-bids" className="lg:col-span-2 rounded-2xl bg-slate-900/80 border border-slate-800/80 p-6 md:p-8 shadow-xl">
             <div className="flex items-center justify-between mb-6">
@@ -2247,15 +3219,15 @@ export default function App() {
                   const isTiedWinnerBid = (isTiedAtClose || isTiedLive) && activeTiedBids.some(tb => tb.id === bid.id);
                   const isHighest = !(isTiedAtClose || isTiedLive) && displayedWinner && displayedWinner.id === bid.id;
                   return (
-                    <div 
+                    <div
                       key={bid.id}
                       className={`p-4 rounded-xl border transition-all ${
                         isTiedWinnerBid
                           ? 'bg-amber-500/15 border-amber-400/50 shadow-lg shadow-amber-500/10'
-                          : isHighest 
-                            ? 'bg-amber-500/10 border-amber-500/40 shadow-lg shadow-amber-500/5' 
-                            : isValid 
-                              ? 'bg-slate-950/60 border-slate-800/80 hover:border-slate-700' 
+                          : isHighest
+                            ? 'bg-amber-500/10 border-amber-500/40 shadow-lg shadow-amber-500/5'
+                            : isValid
+                              ? 'bg-slate-950/60 border-slate-800/80 hover:border-slate-700'
                               : 'bg-slate-950/30 border-slate-900 opacity-60'
                       }`}
                     >
@@ -2334,7 +3306,10 @@ export default function App() {
                 You can inject test bids or customize the auction parameters at any time using the configuration panel.
               </p>
               <button
-                onClick={() => setShowTesterModal(true)}
+                onClick={() => {
+                  setModalTab('config');
+                  setShowTesterModal(true);
+                }}
                 disabled={auctionFinalized && wasLiveBeforeClose}
                 className="mt-3 w-full py-2 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors shadow-md"
               >
@@ -2352,13 +3327,21 @@ export default function App() {
         <p><a href="https://github.com/TheButterZone/NostrAuction" target="_blank">NostrAuction Nostr Auction Terminal</a> · Powered by Decentralized Relays & Bitcoin Block Height Verification · <a href="bitcoin:bc1qn5kua7a4r7xasgnd6mt4k5huv45gcm3rs545u2">LLM war-coded by TheButterZone</a></p>
       </footer>
 
-      {/* Configuration & Tester Modal */}
+      {/* Configuration, Tester & Terminal Witness Modal */}
       {showTesterModal && (
         <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-950/80 backdrop-blur-sm p-4 flex items-start sm:items-center justify-center">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full max-h-[calc(100dvh-2rem)] overflow-y-auto my-auto p-4 sm:p-6 shadow-2xl relative">
-            <div className="flex items-center justify-between mb-4 sm:mb-6">
+            <div className="flex items-center justify-between mb-4">
               <h3 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
-                <Settings2 className="w-5 h-5 text-amber-400 shrink-0" /> Configure & Test Auction
+                {modalTab === 'config' ? (
+                  <>
+                    <Settings2 className="w-5 h-5 text-amber-400 shrink-0" /> Configure & Test
+                  </>
+                ) : (
+                  <>
+                    <Terminal className="w-5 h-5 text-amber-400 shrink-0" /> Terminal Witness
+                  </>
+                )}
               </h3>
               <button
                 type="button"
@@ -2370,170 +3353,327 @@ export default function App() {
               </button>
             </div>
 
-            <div className="space-y-3 sm:space-y-4">
-              {/* Live-Witness Warning */}
-              <div className="bg-amber-500/10 border border-amber-500/40 rounded-xl p-3 sm:p-4 space-y-2">
-                <div className="flex items-center gap-2 text-amber-400 font-bold text-xs sm:text-sm">
-                  <span>⚠</span>
-                  <span>KEEP THIS TAB FOCUSED IN FOREGROUND FOR LIVE-WITNESSED CLOSE</span>
-                </div>
-                <p className="text-xs text-amber-100/90 leading-relaxed">
-                  Nostr relay connections automatically reconnect in the background, so backgrounded tabs will still catch up on bids. However, to lock in <strong>Live-Witnessed</strong> finalization at the closing block, keep this tab visible and focused in the foreground when the Mempool WebSocket delivers the closing block.
-                </p>
-                <ul className="list-disc pl-5 space-y-1 text-xs text-amber-100/90 leading-relaxed">
-                  <li>Keep this tab visible and focused (`visibilityState === 'visible'` and `hasFocus()`) when the closing block is mined.</li>
-                  <li>Avoid refreshing the tab around the closing block.</li>
-                  <li>Check the Mempool WS status so block events arrive live.</li>
-                </ul>
-                <p className="text-xs text-amber-200 font-semibold leading-relaxed">
-                  If you open or reload after the closing block is already mined, or if the tab is not foreground-focused when the block arrives, it cannot be marked Live-Witnessed.
-                </p>
-              </div>
+            {/* Modal Tabs */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-950 border border-slate-800 mb-4">
+              <button
+                type="button"
+                onClick={() => setModalTab('config')}
+                className={`py-2 px-3 rounded-lg text-xs font-mono font-semibold transition-colors cursor-pointer ${
+                  modalTab === 'config'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Configure & Test
+              </button>
+              <button
+                type="button"
+                onClick={() => setModalTab('witness')}
+                className={`py-2 px-3 rounded-lg text-xs font-mono font-semibold transition-colors cursor-pointer ${
+                  modalTab === 'witness'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Terminal Witness
+              </button>
+            </div>
 
-              <div>
-                <label className="block text-xs font-mono text-slate-300 mb-1">Auction Event (nevent / note1 / ID)</label>
-                <input
-                  type="text"
-                  value={neventInput}
-                  onChange={e => setNeventInput(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-sm font-mono text-slate-100 focus:outline-none focus:border-amber-500"
-                />
-              </div>
-
-              <div>
-                {!showAnchorField && !anchorInput.trim() ? (
-                  <button
-                    type="button"
-                    onClick={() => setShowAnchorField(true)}
-                    className="text-xs font-mono text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
-                  >
-                    + Also track another note
-                  </button>
-                ) : (
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="block text-xs font-mono text-slate-300">Also Track Another Note (Optional)</label>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAnchorInput('');
-                          setShowAnchorField(false);
-                        }}
-                        className="text-[11px] font-mono text-slate-400 hover:text-slate-200 cursor-pointer"
-                      >
-                        Remove
-                      </button>
+            {modalTab === 'config' ? (
+              <>
+                <div className="space-y-3 sm:space-y-4">
+                  {/* Live-Witness Warning */}
+                  <div className="bg-amber-500/10 border border-amber-500/40 rounded-xl p-3 sm:p-4 space-y-2">
+                    <div className="flex items-center gap-2 text-amber-400 font-bold text-xs sm:text-sm">
+                      <span>⚠</span>
+                      <span>KEEP THIS TAB FOCUSED IN FOREGROUND FOR LIVE-WITNESSED CLOSE</span>
                     </div>
+                    <p className="text-xs text-amber-100/90 leading-relaxed">
+                      Nostr relay connections automatically reconnect in the background, so backgrounded tabs will still catch up on bids. However, to lock in <strong>Live-Witnessed</strong> finalization at the closing block, keep this tab visible and focused in the foreground when the Mempool WebSocket delivers the closing block.
+                    </p>
+                    <ul className="list-disc pl-5 space-y-1 text-xs text-amber-100/90 leading-relaxed">
+                      <li>Keep this tab visible and focused (`visibilityState === 'visible'` and `hasFocus()`) when the closing block is mined.</li>
+                      <li>Avoid refreshing the tab around the closing block.</li>
+                      <li>Check the Mempool WS status so block events arrive live.</li>
+                    </ul>
+                    <p className="text-xs text-amber-200 font-semibold leading-relaxed">
+                      If you open or reload after the closing block is already mined, or if the tab is not foreground-focused when the block arrives, it cannot be marked Live-Witnessed.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-mono text-slate-300 mb-1">Auction Event (nevent / note1 / ID)</label>
                     <input
                       type="text"
-                      value={anchorInput}
-                      onChange={e => setAnchorInput(e.target.value)}
-                      placeholder="Paste another nevent, note1, or event ID"
+                      value={neventInput}
+                      onChange={e => setNeventInput(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-sm font-mono text-slate-100 focus:outline-none focus:border-amber-500"
                     />
                   </div>
-                )}
-              </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
-                <div>
-                  <label className="block text-xs font-mono text-slate-300 mb-1">Starting Bid (sats)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={startingBidInput}
-                    onChange={e => setStartingBidInput(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-sm font-mono text-slate-100 focus:outline-none focus:border-amber-500"
-                  />
+                  <div>
+                    {!showAnchorField && !anchorInput.trim() ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowAnchorField(true)}
+                        className="text-xs font-mono text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
+                      >
+                        + Also track another note
+                      </button>
+                    ) : (
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-mono text-slate-300">Also Track Another Note (Optional)</label>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAnchorInput('');
+                              setShowAnchorField(false);
+                            }}
+                            className="text-[11px] font-mono text-slate-400 hover:text-slate-200 cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          value={anchorInput}
+                          onChange={e => setAnchorInput(e.target.value)}
+                          placeholder="Paste another nevent, note1, or event ID"
+                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-sm font-mono text-slate-100 focus:outline-none focus:border-amber-500"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+                    <div>
+                      <label className="block text-xs font-mono text-slate-300 mb-1">Starting Bid (sats)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={startingBidInput}
+                        onChange={e => setStartingBidInput(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-sm font-mono text-slate-100 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-mono text-slate-300 mb-1">Closing Block Height</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={targetBlockInput}
+                        onChange={e => setTargetBlockInput(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-sm font-mono text-slate-100 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Quick Test Case Loader */}
+                  <div className="bg-slate-950/50 p-3.5 sm:p-4 rounded-xl border border-slate-800/80">
+                    <span className="text-xs font-mono text-amber-400 block mb-2 font-semibold">⚡ Load User Test Case</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNeventInput(DEFAULT_TEST_NEVENT);
+                        setAnchorInput('');
+                        setShowAnchorField(false);
+                        setStartingBidInput(String(DEFAULT_STARTING_BID));
+                        setTargetBlockInput(String(DEFAULT_TARGET_BLOCK));
+                        setShowTesterModal(false);
+                      }}
+                      className="w-full py-2 px-3 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-mono rounded-lg border border-amber-500/30 transition-colors text-left flex items-center justify-between cursor-pointer"
+                    >
+                      <span>Test Event {DEFAULT_TARGET_BLOCK} ({DEFAULT_STARTING_BID.toLocaleString()} sats)</span>
+                      <span className="text-amber-400">Load →</span>
+                    </button>
+                  </div>
+
+                  {/* Simulate Incoming Bids */}
+                  <div className="bg-slate-950/50 p-3.5 sm:p-4 rounded-xl border border-slate-800/80">
+                    <span className="text-xs font-mono text-slate-300 block mb-2 font-semibold">Simulate Incoming Relay Bid</span>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          injectSimulatedBid(320000, "CyberSatoshi");
+                        }}
+                        disabled={liveCloseLockedRef.current}
+                        className="py-2 px-3 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-xs font-mono rounded-lg transition-colors text-center cursor-pointer"
+                      >
+                        Bid 320,000 sats
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          injectSimulatedBid(400000, "LightningWhale");
+                        }}
+                        disabled={liveCloseLockedRef.current}
+                        className="py-2 px-3 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-xs font-mono rounded-lg transition-colors text-center cursor-pointer"
+                      >
+                        Bid 400,000 sats
+                      </button>
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-mono text-slate-300 mb-1">Closing Block Height</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={targetBlockInput}
-                    onChange={e => setTargetBlockInput(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-sm font-mono text-slate-100 focus:outline-none focus:border-amber-500"
-                  />
-                </div>
-              </div>
 
-              {/* Quick Test Case Loader */}
-              <div className="bg-slate-950/50 p-3.5 sm:p-4 rounded-xl border border-slate-800/80">
-                <span className="text-xs font-mono text-amber-400 block mb-2 font-semibold">⚡ Load User Test Case</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setNeventInput(DEFAULT_TEST_NEVENT);
-                    setAnchorInput('');
-                    setShowAnchorField(false);
-                    setStartingBidInput(String(DEFAULT_STARTING_BID));
-                    setTargetBlockInput(String(DEFAULT_TARGET_BLOCK));
-                    setShowTesterModal(false);
-                  }}
-                  className="w-full py-2 px-3 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-mono rounded-lg border border-amber-500/30 transition-colors text-left flex items-center justify-between cursor-pointer"
-                >
-                  <span>Test Event {DEFAULT_TARGET_BLOCK} ({DEFAULT_STARTING_BID.toLocaleString()} sats)</span>
-                  <span className="text-amber-400">Load →</span>
-                </button>
-              </div>
-
-              {/* Simulate Incoming Bids */}
-              <div className="bg-slate-950/50 p-3.5 sm:p-4 rounded-xl border border-slate-800/80">
-                <span className="text-xs font-mono text-slate-300 block mb-2 font-semibold">Simulate Incoming Relay Bid</span>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="sticky bottom-0 flex items-center justify-end gap-3 mt-4 sm:mt-6 pt-3 sm:pt-4 pb-1 border-t border-slate-800 bg-slate-900">
                   <button
                     type="button"
-                    onClick={() => {
-                      injectSimulatedBid(320000, "CyberSatoshi");
-                    }}
-                    disabled={liveCloseLockedRef.current}
-                    className="py-2 px-3 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-xs font-mono rounded-lg transition-colors text-center cursor-pointer"
+                    onClick={() => setShowTesterModal(false)}
+                    className="px-4 py-2 text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700 rounded-xl transition-colors cursor-pointer"
                   >
-                    Bid 320,000 sats
+                    Close
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      injectSimulatedBid(400000, "LightningWhale");
+                      setShowTesterModal(false);
+                      const url = new URL(window.location.href);
+                      url.searchParams.set('nevent', neventInput);
+                      if (anchorInput.trim()) {
+                        url.searchParams.set('anchor', anchorInput.trim());
+                      } else {
+                        url.searchParams.delete('anchor');
+                      }
+                      url.searchParams.set('start', startingBidInput);
+                      url.searchParams.set('block', targetBlockInput);
+                      window.history.pushState({}, '', url.toString());
                     }}
-                    disabled={liveCloseLockedRef.current}
-                    className="py-2 px-3 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-xs font-mono rounded-lg transition-colors text-center cursor-pointer"
+                    className="px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-xl transition-colors shadow-lg cursor-pointer"
                   >
-                    Bid 400,000 sats
+                    Apply & Update Nsite
                   </button>
                 </div>
-              </div>
-            </div>
+              </>
+            ) : (
+              <>
+                <div className="space-y-4">
+                  {/* Status Strip */}
+                  <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-3.5 space-y-2 text-xs font-mono">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Mode</span>
+                      <span className={`px-2 py-0.5 rounded border font-semibold ${
+                        isPostCloseAudit
+                          ? 'text-amber-300 bg-amber-500/10 border-amber-500/30'
+                          : 'text-emerald-300 bg-emerald-500/10 border-emerald-500/30'
+                      }`}>
+                        {isPostCloseAudit ? 'Post-Close Audit' : 'Live Witness'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Closing Block</span>
+                      <span className="text-slate-100">{targetBlockNum.toLocaleString()}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Starting Bid</span>
+                      <span className="text-slate-100">{startingBidNum.toLocaleString()} sats</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Baked Relays</span>
+                      <span className="text-amber-300">{decodedRelays.length} relays</span>
+                    </div>
+                  </div>
 
-            <div className="sticky bottom-0 flex items-center justify-end gap-3 mt-4 sm:mt-6 pt-3 sm:pt-4 pb-1 border-t border-slate-800 bg-slate-900">
-              <button
-                type="button"
-                onClick={() => setShowTesterModal(false)}
-                className="px-4 py-2 text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700 rounded-xl transition-colors cursor-pointer"
-              >
-                Close
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowTesterModal(false);
-                  const url = new URL(window.location.href);
-                  url.searchParams.set('nevent', neventInput);
-                  if (anchorInput.trim()) {
-                    url.searchParams.set('anchor', anchorInput.trim());
-                  } else {
-                    url.searchParams.delete('anchor');
-                  }
-                  url.searchParams.set('start', startingBidInput);
-                  url.searchParams.set('block', targetBlockInput);
-                  window.history.pushState({}, '', url.toString());
-                }}
-                className="px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-xl transition-colors shadow-lg cursor-pointer"
-              >
-                Apply & Update Nsite
-              </button>
-            </div>
+                  {/* Primary Download CTA */}
+                  <button
+                    type="button"
+                    onClick={downloadWitnessScript}
+                    className="w-full py-2.5 px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-mono font-bold flex items-center justify-center gap-2 transition-colors shadow-lg cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    Download nostrauction_witness.py
+                  </button>
+
+                  {/* Short override hint (defaults are baked into the downloaded script) */}
+                  <div className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-[11px] font-mono text-slate-300 overflow-x-auto whitespace-nowrap">
+                    Run: <span className="text-amber-300">{buildWitnessCommand()}</span>
+                  </div>
+
+                  {/* Optional Flags */}
+                  <div className="rounded-xl bg-slate-950/50 border border-slate-800/80 p-3.5 space-y-3">
+                    <span className="text-xs font-mono text-slate-300 font-semibold block">Optional Flags</span>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-mono text-slate-400 mb-1">Poll (sec)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={witnessPollSeconds}
+                          onChange={e => setWitnessPollSeconds(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-mono text-slate-400 mb-1">Max Hops</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={witnessMaxHops}
+                          onChange={e => setWitnessMaxHops(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                        />
+                      </div>
+                      <div className="col-span-2 sm:col-span-1">
+                        <label className="block text-[11px] font-mono text-slate-400 mb-1">Budget (sec)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={witnessSweepBudget}
+                          onChange={e => setWitnessSweepBudget(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-mono text-slate-400 mb-1">JSONL Log File</label>
+                      <input
+                        type="text"
+                        value={witnessLogPath}
+                        onChange={e => setWitnessLogPath(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-4 pt-1 text-xs font-mono text-slate-300">
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={witnessNoBell}
+                          onChange={e => setWitnessNoBell(e.target.checked)}
+                          className="rounded border-slate-700 bg-slate-900 text-amber-400"
+                        />
+                        <span>--no-bell</span>
+                      </label>
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={witnessNoNip65}
+                          onChange={e => setWitnessNoNip65(e.target.checked)}
+                          className="rounded border-slate-700 bg-slate-900 text-amber-400"
+                        />
+                        <span>--no-nip65</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Audit & Log Hint */}
+                  <div className="rounded-xl bg-slate-950/40 border border-slate-800/60 p-3 text-[11px] font-mono text-slate-400 space-y-1">
+                    <p>Baked NIP-65 relays are a point-in-time snapshot from this session; the script still queries kind 10002 live unless <span className="text-slate-200">--no-nip65</span> is set.</p>
+                    <p>Live log check: <span className="text-amber-300">tail -f {shellQuote(activeLogFile)}</span></p>
+                  </div>
+                </div>
+
+                <div className="sticky bottom-0 flex items-center justify-end gap-3 mt-4 sm:mt-6 pt-3 sm:pt-4 pb-1 border-t border-slate-800 bg-slate-900">
+                  <button
+                    type="button"
+                    onClick={() => setShowTesterModal(false)}
+                    className="px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-xl transition-colors cursor-pointer"
+                  >
+                    Done
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
