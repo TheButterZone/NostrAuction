@@ -55,14 +55,15 @@ const DEFAULT_RELAYS = [
   "wss://nostr.bitcoiner.social",
 ];
 
-const WITNESS_SCRIPT_BODY = `"""
+// Built with String.raw so Python regexes, \r\n headers, \n JSONL lines, and \a bell stay intact.
+const WITNESS_SCRIPT_BODY = String.raw`"""
 NostrAuction lightweight zero-dependency stdlib terminal witness.
 
 1. Monitors wss://mempool.space/api/v1/ws (with periodic REST tip checks & monotonic height guard).
-2. Runs short-lived REQ/EOSE backfill sweeps across DEFAULT_RELAYS + NIP-65 kind 10002 relays.
-3. Maintains persistent live REQ streams across relays so newly arriving bids print immediately.
+2. Runs convergence REQ/EOSE backfill sweeps across DEFAULT_RELAYS + NIP-65 kind 10002 relays.
+3. Maintains persistent live REQ streams with dynamic target updates so newly arriving bids print immediately.
 4. Appends every seen bid event to a JSONL witness log and prints only newly seen bids.
-5. On closing block, runs one final ingestion sweep, fetches the closing block timestamp, and locks winner/tie.
+5. On closing block, runs a final re-query convergence sweep, fetches the closing block timestamp, and locks winner/tie.
 """
 
 from __future__ import annotations
@@ -83,6 +84,22 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlparse
+
+DEFAULT_NEVENT = "nevent1qgspnzhy9x60m7m66rg9c6rhcwev0k66ahllj72xst799l2sar8wy7sqyz00g9htar9cly8nu9pag5ydrnjtvf0lra7qar4ts4jauyyuh0cavmdttpz"
+DEFAULT_STARTING_BID = 250000
+DEFAULT_TARGET_BLOCK = 977136
+
+DEFAULT_RELAYS = [
+    "wss://relay.ditto.pub",
+    "wss://relay.dreamith.to",
+    "wss://relay.primal.net",
+    "wss://relay.damus.io",
+    "wss://nos.lol",
+    "wss://bitcoiner.social",
+    "wss://purplerelay.com",
+    "wss://relay.cyberguy.fyi",
+    "wss://nostr.bitcoiner.social",
+]
 
 BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 BECH32_GEN = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
@@ -241,22 +258,22 @@ class StdlibWebSocket:
 
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         req = (
-            f"GET {path} HTTP/1.1\\r\\n"
-            f"Host: {host}:{port}\\r\\n"
-            "Upgrade: websocket\\r\\n"
-            "Connection: Upgrade\\r\\n"
-            f"Sec-WebSocket-Key: {key}\\r\\n"
-            "Sec-WebSocket-Version: 13\\r\\n\\r\\n"
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
         ).encode("ascii")
         self.sock.sendall(req)
 
         buf = b""
-        while b"\\r\\n\\r\\n" not in buf:
+        while b"\r\n\r\n" not in buf:
             chunk = self.sock.recv(4096)
             if not chunk:
                 raise ConnectionError(f"Handshake EOF from {self.url}")
             buf += chunk
-        status_line = buf.split(b"\\r\\n\\r\\n", 1)[0].decode("latin1").splitlines()[0]
+        status_line = buf.split(b"\r\n\r\n", 1)[0].decode("latin1").splitlines()[0]
         if " 101 " not in status_line:
             raise ConnectionError(f"Handshake failed for {self.url}: {status_line}")
 
@@ -367,7 +384,7 @@ class StdlibWebSocket:
 
 
 def parse_decimal_with_mixed_separators(raw: str) -> Optional[float]:
-    cleaned = re.sub(r"\\s+", "", (raw or "").strip())
+    cleaned = re.sub(r"\s+", "", (raw or "").strip())
     if not cleaned:
         return None
     has_comma = "," in cleaned
@@ -382,12 +399,12 @@ def parse_decimal_with_mixed_separators(raw: str) -> Optional[float]:
         parts = cleaned.split(",")
         if len(parts) == 2 and 1 <= len(parts[1]) <= 2 and len(parts[0]) <= 3:
             normalized = f"{parts[0]}.{parts[1]}"
-        elif re.fullmatch(r"\\d{1,3}(?:,\\d{3})+", cleaned):
+        elif re.fullmatch(r"\d{1,3}(?:,\d{3})+", cleaned):
             normalized = cleaned.replace(",", "")
         else:
             normalized = cleaned.replace(",", ".")
     elif has_dot:
-        if re.fullmatch(r"\\d{1,3}(?:\\.\\d{3})+", cleaned):
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", cleaned):
             normalized = cleaned.replace(".", "")
     try:
         val = float(normalized)
@@ -417,9 +434,9 @@ def parse_bid_token_to_sats(raw_num: str, unit: str) -> Optional[int]:
         return round(num * mult)
 
     trimmed = raw_num.strip()
-    if re.fullmatch(r"\\d{1,3}(?:,\\d{3})+", trimmed):
+    if re.fullmatch(r"\d{1,3}(?:,\d{3})+", trimmed):
         return int(trimmed.replace(",", ""))
-    if re.fullmatch(r"\\d{1,3}(?:\\.\\d{3})+", trimmed):
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", trimmed):
         return int(trimmed.replace(".", ""))
     if "," not in trimmed and "." not in trimmed:
         val = int(trimmed, 10)
@@ -440,10 +457,10 @@ def is_non_bid_context(text: str, start: int, end: int, raw_token: str) -> bool:
     glued_after = re.match(r"^([a-z]+)", after)
     if glued_after and glued_after.group(1) not in UNIT_WORDS:
         return True
-    prev_word = re.search(r"([a-z0-9]+)\\s*[:=#-]?\\s*$", before)
+    prev_word = re.search(r"([a-z0-9]+)\s*[:=#-]?\s*$", before)
     if prev_word and prev_word.group(1) in NON_BID_CONTEXT_WORDS:
         return True
-    next_word = re.match(r"^\\s*[:=#-]?\\s*([a-z0-9]+)", after)
+    next_word = re.match(r"^\s*[:=#-]?\s*([a-z0-9]+)", after)
     if next_word and next_word.group(1) in NON_BID_CONTEXT_WORDS and next_word.group(1) not in UNIT_WORDS:
         return True
     return False
@@ -453,12 +470,12 @@ def extract_sats_from_text(text: str, starting_bid_sats: int = 0) -> Optional[in
     if not text:
         return None
     sanitized = text.lower()
-    sanitized = re.sub(r"https?://\\S+", " ", sanitized)
-    sanitized = re.sub(r"\\b(?:nevent1|note1|npub1|nprofile1|naddr1)[023456789acdefghjklmnpqrstuvwxyz]+\\b", " ", sanitized)
-    sanitized = re.sub(r"\\b[0-9a-f]{16,}\\b", " ", sanitized)
+    sanitized = re.sub(r"https?://\S+", " ", sanitized)
+    sanitized = re.sub(r"\b(?:nevent1|note1|npub1|nprofile1|naddr1)[023456789acdefghjklmnpqrstuvwxyz]+\b", " ", sanitized)
+    sanitized = re.sub(r"\b[0-9a-f]{16,}\b", " ", sanitized)
 
     candidates: List[int] = []
-    pattern = re.compile(r"([+]?\\d+(?:[.,]\\d+)*)\\s*(btc|satoshis?|sats?|k|m)?(?![a-z0-9_])")
+    pattern = re.compile(r"([+]?\d+(?:[.,]\d+)*)\s*(btc|satoshis?|sats?|k|m)?(?![a-z0-9_])")
     for m in pattern.finditer(sanitized):
         raw_num = m.group(1)
         unit = m.group(2) or ""
@@ -535,16 +552,20 @@ def fetch_nip65_relays(author_pubkey: str, seed_relays: List[str], timeout: floa
     lock = threading.Lock()
     newest: Optional[dict] = None
     done = threading.Event()
+    sockets: List[StdlibWebSocket] = []
     remaining = len(seed_relays)
+    deadline = time.monotonic() + timeout
 
     def query_relay(url: str) -> None:
         nonlocal newest, remaining
         sub_id = f"nip65_{os.urandom(4).hex()}"
-        ws = StdlibWebSocket(url, timeout=timeout)
+        per_call_timeout = max(0.25, min(timeout, deadline - time.monotonic()))
+        ws = StdlibWebSocket(url, timeout=per_call_timeout)
+        with lock:
+            sockets.append(ws)
         try:
             ws.connect()
             ws.send_json(["REQ", sub_id, {"kinds": [10002], "authors": [author], "limit": 1}])
-            deadline = time.monotonic() + timeout
             while time.monotonic() < deadline and not done.is_set():
                 msg = ws.recv_text()
                 if msg is None:
@@ -576,11 +597,17 @@ def fetch_nip65_relays(author_pubkey: str, seed_relays: List[str], timeout: floa
         threading.Thread(target=query_relay, args=(url,), daemon=True).start()
 
     done.wait(timeout=timeout)
-    if not newest or not isinstance(newest.get("tags"), list):
+    done.set()
+    with lock:
+        for ws in list(sockets):
+            ws.close()
+        snapshot = newest
+
+    if not snapshot or not isinstance(snapshot.get("tags"), list):
         return []
 
     discovered: List[str] = []
-    for tag in newest["tags"]:
+    for tag in snapshot["tags"]:
         if not isinstance(tag, list) or len(tag) < 2 or tag[0] != "r":
             continue
         marker = str(tag[2]).strip().lower() if len(tag) >= 3 and tag[2] else ""
@@ -603,24 +630,27 @@ def run_backfill_sweep(
     relays: List[str],
     root_ids: Set[str],
     author_pubkey: str,
-    starting_bid: int,
     on_event: callable,
     known_targets: Optional[Set[str]] = None,
     queried_targets: Optional[Set[str]] = None,
     force_requery: bool = False,
     per_relay_timeout: float = 4.0,
-    max_hops: int = 12,
+    max_hops: int = 0,
     chunk_size: int = 80,
     max_seconds: float = 45.0,
 ) -> Set[str]:
     visited_targets: Set[str] = {x.lower() for x in root_ids if x}
     if known_targets:
         visited_targets.update(x.lower() for x in known_targets if x)
-    # Skip targets already swept on prior passes unless force_requery is set for the final close sweep.
+
+    # Non-forced sweeps resume from unqueried targets; closing sweeps re-query the full graph.
     already_queried: Set[str] = set() if force_requery else {x.lower() for x in (queried_targets or set()) if x}
-    frontier: Set[str] = {x for x in visited_targets if x not in already_queried} if not force_requery else set(visited_targets)
-    if not frontier and not force_requery:
-        frontier = {x.lower() for x in root_ids if x}
+    frontier: Set[str] = (
+        set(visited_targets)
+        if force_requery
+        else ({x for x in visited_targets if x not in already_queried} or {x.lower() for x in root_ids if x})
+    )
+
     pending_by_parent: Dict[str, List[Tuple[dict, str]]] = {}
     accepted_ids: Set[str] = set(visited_targets)
     lock = threading.Lock()
@@ -649,7 +679,7 @@ def run_backfill_sweep(
                 attach_and_emit(child_ev, child_relay, next_frontier)
 
     hop = 0
-    while frontier and hop < max_hops and (time.monotonic() - sweep_start) < max_seconds:
+    while frontier and (max_hops <= 0 or hop < max_hops) and (time.monotonic() - sweep_start) < max_seconds:
         hop += 1
         targets = sorted(frontier)
         frontier.clear()
@@ -738,6 +768,24 @@ def run_live_relay_stream(
     active_sockets: List[StdlibWebSocket],
     sockets_lock: threading.Lock,
 ) -> None:
+    pending_by_parent: Dict[str, List[Tuple[dict, str]]] = {}
+
+    def flush_pending_children(parent_id: str, known: Set[str], to_emit: List[Tuple[dict, str]]) -> None:
+        queued = pending_by_parent.pop(parent_id, None)
+        if not queued:
+            return
+        for child_ev, child_relay in queued:
+            child_id = str(child_ev.get("id", "")).lower()
+            if not child_id or child_id in known:
+                continue
+            known.add(child_id)
+            child_tags = child_ev.get("tags") if isinstance(child_ev.get("tags"), list) else []
+            for t in child_tags:
+                if isinstance(t, list) and len(t) >= 2 and t[0] in ("e", "E") and t[1]:
+                    known.add(str(t[1]).lower())
+            to_emit.append((child_ev, child_relay))
+            flush_pending_children(child_id, known, to_emit)
+
     def stream_relay(url: str) -> None:
         backoff = 1.0
         while not stop_event.is_set():
@@ -747,9 +795,13 @@ def run_live_relay_stream(
                 ws.connect()
                 backoff = 1.0
                 with sockets_lock:
+                    if stop_event.is_set():
+                        ws.close()
+                        return
                     active_sockets.append(ws)
                 with targets_lock:
-                    targets = sorted(known_targets_ref.get("ids") or root_ids)
+                    targets = sorted((known_targets_ref.get("ids") or set()) | set(root_ids))
+                subscribed_count = len(targets)
                 for idx, chunk in enumerate(_chunked(targets, 80)):
                     ws.send_json(["REQ", f"live_e_{sub_token}_{idx}", {"kinds": [1, 1111], "#e": chunk}])
                     ws.send_json(["REQ", f"live_E_{sub_token}_{idx}", {"kinds": [1, 1111], "#E": chunk}])
@@ -759,36 +811,45 @@ def run_live_relay_stream(
                 last_resub = time.monotonic()
                 while not stop_event.is_set():
                     raw = ws.recv_text()
-                    if raw is None:
-                        continue
-                    try:
-                        data = json.loads(raw)
-                    except json.JSONDecodeError:
-                        data = None
-                    if isinstance(data, list) and len(data) >= 3 and data[0] == "EVENT" and isinstance(data[2], dict):
-                        ev = data[2]
-                        ev_id = str(ev.get("id", "")).lower()
-                        tags = ev.get("tags") if isinstance(ev.get("tags"), list) else []
-                        refs = [
-                            str(t[1]).lower()
-                            for t in tags
-                            if isinstance(t, list) and len(t) >= 2 and t[0] in ("e", "E") and t[1]
-                        ]
-                        with targets_lock:
-                            known = known_targets_ref.setdefault("ids", set(root_ids))
-                            belongs = ev_id in known or any(r in known for r in refs)
-                            if belongs and ev_id:
-                                known.add(ev_id)
-                                for r in refs:
-                                    if r:
-                                        known.add(r)
-                        if belongs:
-                            on_event(ev, url)
+                    if raw is not None:
+                        try:
+                            data = json.loads(raw)
+                        except json.JSONDecodeError:
+                            data = None
+                        if isinstance(data, list) and len(data) >= 3 and data[0] == "EVENT" and isinstance(data[2], dict):
+                            ev = data[2]
+                            ev_id = str(ev.get("id", "")).lower()
+                            tags = ev.get("tags") if isinstance(ev.get("tags"), list) else []
+                            refs = [
+                                str(t[1]).lower()
+                                for t in tags
+                                if isinstance(t, list) and len(t) >= 2 and t[0] in ("e", "E") and t[1]
+                            ]
+                            to_emit: List[Tuple[dict, str]] = []
+                            with targets_lock:
+                                known = known_targets_ref.setdefault("ids", set(root_ids))
+                                known.update(root_ids)
+                                belongs = bool(ev_id) and (ev_id in known or any(r in known for r in refs))
+                                if belongs:
+                                    known.add(ev_id)
+                                    for r in refs:
+                                        if r:
+                                            known.add(r)
+                                    to_emit.append((ev, url))
+                                    flush_pending_children(ev_id, known, to_emit)
+                                elif ev_id and refs:
+                                    for r in refs:
+                                        bucket = pending_by_parent.setdefault(r, [])
+                                        if not any(existing.get("id", "").lower() == ev_id for existing, _ in bucket):
+                                            bucket.append((ev, url))
+                            for emit_ev, emit_relay in to_emit:
+                                on_event(emit_ev, emit_relay)
 
-                    if time.monotonic() - last_resub >= 45.0:
+                    with targets_lock:
+                        targets = sorted((known_targets_ref.get("ids") or set()) | set(root_ids))
+                    if len(targets) != subscribed_count or (time.monotonic() - last_resub) >= 15.0:
                         last_resub = time.monotonic()
-                        with targets_lock:
-                            targets = sorted(known_targets_ref.get("ids") or root_ids)
+                        subscribed_count = len(targets)
                         for idx, chunk in enumerate(_chunked(targets, 80)):
                             ws.send_json(["REQ", f"live_e_{sub_token}_{idx}", {"kinds": [1, 1111], "#e": chunk}])
                             ws.send_json(["REQ", f"live_E_{sub_token}_{idx}", {"kinds": [1, 1111], "#E": chunk}])
@@ -818,7 +879,7 @@ def main() -> int:
     parser.add_argument("--log", default="nostrauction_bids.jsonl", help="Append-only JSONL witness log path")
     parser.add_argument("--relay", action="append", default=[], help="Additional relay URL (repeatable)")
     parser.add_argument("--no-nip65", action="store_true", help="Skip NIP-65 kind 10002 discovery")
-    parser.add_argument("--max-hops", type=int, default=12, help="Max reply-chain hops per backfill sweep")
+    parser.add_argument("--max-hops", type=int, default=0, help="Max reply-chain hops per sweep (0 = until convergence)")
     parser.add_argument("--sweep-budget", type=float, default=45.0, help="Max seconds per backfill sweep")
     parser.add_argument("--no-bell", action="store_true", help="Disable terminal bell on closing block")
     args = parser.parse_args()
@@ -909,7 +970,7 @@ def main() -> int:
                             "created_at": bid.created_at,
                             "content": bid.content,
                         },
-                    }) + "\\n")
+                    }) + "\n")
                 if announce_new:
                     print(f"[bid] {amount:>12,} sats | {npub_encode(pubkey)[:16]}... | {relay_url} | {content[:80]!r}", flush=True)
 
@@ -917,8 +978,8 @@ def main() -> int:
         with sockets_lock:
             for ws in list(active_relay_sockets):
                 ws.close()
-        for ws in list(active_mempool_ws):
-            ws.close()
+            for ws in list(active_mempool_ws):
+                ws.close()
 
     def lock_auction(height: int, observed_ts: Optional[int]) -> None:
         if locked_event.is_set():
@@ -926,14 +987,13 @@ def main() -> int:
         locked_event.set()
         witnessed_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-        print(f"\\n[close] Block {height:,} reached — running final ingestion sweep across {len(relays)} relays...", flush=True)
+        print(f"\n[close] Block {height:,} reached — running final ingestion sweep across {len(relays)} relays...", flush=True)
         with targets_lock:
             known_snapshot = set(known_targets_ref.get("ids") or root_ids)
         final_targets = run_backfill_sweep(
             relays,
             root_ids,
             author_pubkey,
-            args.start,
             lambda ev, u: record_event(ev, u, announce_new=True),
             known_targets=known_snapshot,
             queried_targets=queried_targets,
@@ -966,7 +1026,7 @@ def main() -> int:
             print("RESULT: No qualifying bids.")
         print("=" * 64, flush=True)
         if not args.no_bell:
-            sys.stdout.write("\\a")
+            sys.stdout.write("\a")
             sys.stdout.flush()
         stop_event.set()
         close_all_sockets()
@@ -990,7 +1050,6 @@ def main() -> int:
         relays,
         root_ids,
         author_pubkey,
-        args.start,
         lambda ev, u: record_event(ev, u, announce_new=True),
         queried_targets=queried_targets,
         max_hops=args.max_hops,
@@ -1022,7 +1081,11 @@ def main() -> int:
             ws = StdlibWebSocket("wss://mempool.space/api/v1/ws", timeout=15.0)
             try:
                 ws.connect()
-                active_mempool_ws[:] = [ws]
+                with sockets_lock:
+                    if stop_event.is_set() or locked_event.is_set():
+                        ws.close()
+                        return
+                    active_mempool_ws[:] = [ws]
                 backoff = 1.0
                 ws.send_json({"action": "want", "data": ["blocks"]})
                 while not stop_event.is_set() and not locked_event.is_set():
@@ -1055,7 +1118,9 @@ def main() -> int:
                     return
             finally:
                 ws.close()
-                active_mempool_ws.clear()
+                with sockets_lock:
+                    if ws in active_mempool_ws:
+                        active_mempool_ws.remove(ws)
 
             if not stop_event.is_set() and not locked_event.is_set():
                 stop_event.wait(timeout=backoff)
@@ -1081,7 +1146,6 @@ def main() -> int:
                     relays,
                     root_ids,
                     author_pubkey,
-                    args.start,
                     lambda ev, u: record_event(ev, u, announce_new=True),
                     known_targets=known_snapshot,
                     queried_targets=queried_targets,
@@ -1093,7 +1157,7 @@ def main() -> int:
                 if check_rest_tip_and_lock():
                     break
     except KeyboardInterrupt:
-        print("\\n[exit] Interrupted by user.")
+        print("\n[exit] Interrupted by user.")
         stop_event.set()
         close_all_sockets()
         return 130
@@ -1123,24 +1187,23 @@ function buildWitnessScriptSource(params: {
     )
   );
   const relaysPython = safeRelays.map(r => `    ${JSON.stringify(r)},`).join('\n');
-  const header = [
-    '#!/usr/bin/env python3',
-    WITNESS_SCRIPT_BODY.replace(
-      'BECH32_CHARSET =',
-      [
-        `DEFAULT_NEVENT = ${JSON.stringify(params.nevent.trim())}`,
-        `DEFAULT_STARTING_BID = ${Math.max(0, Math.floor(params.startingBid))}`,
-        `DEFAULT_TARGET_BLOCK = ${Math.max(0, Math.floor(params.targetBlock))}`,
-        '',
-        'DEFAULT_RELAYS = [',
-        relaysPython,
-        ']',
-        '',
-        'BECH32_CHARSET =',
-      ].join('\n')
-    ),
-  ];
-  return header.join('\n');
+  const bakedDefaults = [
+    `DEFAULT_NEVENT = ${JSON.stringify(params.nevent.trim())}`,
+    `DEFAULT_STARTING_BID = ${Math.max(0, Math.floor(params.startingBid))}`,
+    `DEFAULT_TARGET_BLOCK = ${Math.max(0, Math.floor(params.targetBlock))}`,
+    '',
+    'DEFAULT_RELAYS = [',
+    relaysPython,
+    ']',
+    '',
+    'BECH32_CHARSET =',
+  ].join('\n');
+
+  const bodyWithDefaults = WITNESS_SCRIPT_BODY.includes('BECH32_CHARSET =')
+    ? WITNESS_SCRIPT_BODY.replace('BECH32_CHARSET =', bakedDefaults)
+    : `${bakedDefaults.replace('\n\nBECH32_CHARSET =', '')}\n${WITNESS_SCRIPT_BODY}`;
+
+  return ['#!/usr/bin/env python3', bodyWithDefaults].join('\n');
 }
 
 function normalizeRelayUrl(raw: string): string | null {
@@ -1620,7 +1683,7 @@ export default function App() {
   const [witnessLogPath, setWitnessLogPath] = useState<string>('nostrauction_bids.jsonl');
   const [witnessNoBell, setWitnessNoBell] = useState<boolean>(false);
   const [witnessNoNip65, setWitnessNoNip65] = useState<boolean>(false);
-  const [witnessMaxHops, setWitnessMaxHops] = useState<string>('12');
+  const [witnessMaxHops, setWitnessMaxHops] = useState<string>('0');
   const [witnessSweepBudget, setWitnessSweepBudget] = useState<string>('45');
   const [finalizedWinner, setFinalizedWinner] = useState<Bid | null>(null);
   const [finalizedTiedWinners, setFinalizedTiedWinners] = useState<Bid[]>([]);
@@ -1700,6 +1763,7 @@ export default function App() {
   const wasLiveBeforeCloseRef = useRef<boolean>(true);
   const currentBlockHeightRef = useRef<number | null>(null);
   const liveCloseLockedRef = useRef<boolean>(false);
+  const auctionFinalizedRef = useRef<boolean>(false);
   const liveWitnessedAtRef = useRef<string | null>(null);
   const finalizationSnapshotRef = useRef<Bid[] | null>(null);
   const finalizationStartedRef = useRef<boolean>(false);
@@ -1709,9 +1773,18 @@ export default function App() {
   const initialBlockLoadedRef = useRef<boolean>(false);
   const wsConnectedRef = useRef<boolean>(false);
   const oneBlockAlertPlayedRef = useRef<boolean>(false);
+  const decodedRelaysRef = useRef<string[]>(DEFAULT_RELAYS);
 
   const targetBlockNum = parseNonNegativeInt(targetBlockInput, DEFAULT_TARGET_BLOCK);
   const startingBidNum = parseNonNegativeInt(startingBidInput, DEFAULT_STARTING_BID);
+
+  useEffect(() => {
+    decodedRelaysRef.current = decodedRelays;
+  }, [decodedRelays]);
+
+  useEffect(() => {
+    auctionFinalizedRef.current = auctionFinalized;
+  }, [auctionFinalized]);
 
   const rebuildBidsFromCache = useCallback((minBidSats: number) => {
     const cache = ensureMapRef<string, RawThreadEvent>(rawThreadEventsRef);
@@ -1736,9 +1809,7 @@ export default function App() {
     });
 
     const combined = [...parsedFromThread, ...simBids].sort(compareBidsByAmount);
-    if (bidsRef && typeof bidsRef === 'object') {
-      bidsRef.current = combined;
-    }
+    bidsRef.current = combined;
     setBids(combined);
   }, []);
 
@@ -1748,7 +1819,7 @@ export default function App() {
 
   useEffect(() => {
     startingBidNumRef.current = startingBidNum;
-    if (!liveCloseLockedRef.current) {
+    if (!liveCloseLockedRef.current && !auctionFinalizedRef.current) {
       rebuildBidsFromCache(startingBidNum);
     }
   }, [startingBidNum, rebuildBidsFromCache]);
@@ -1795,6 +1866,7 @@ export default function App() {
     setLiveWitnessedAt(null);
     liveWitnessedAtRef.current = null;
     setAuctionFinalized(false);
+    auctionFinalizedRef.current = false;
     setClosingBlockTimestamp(null);
     lastFinalizedSoundRef.current = false;
     oneBlockAlertPlayedRef.current = false;
@@ -1855,6 +1927,7 @@ export default function App() {
       setWinnerDisplayedAt(new Date().toISOString());
     }
     setAuctionFinalized(true);
+    auctionFinalizedRef.current = true;
     setShowTesterModal(false);
   }, [startingBidNum]);
 
@@ -2154,17 +2227,13 @@ export default function App() {
   // Connect to Relays WebSocket with jittered backoff, watchdog, tab wake-up, and batched ID walking
   useEffect(() => {
     if (!decodedEventId || decodedRelays.length === 0) return;
-    if (liveCloseLockedRef.current || auctionFinalized) return;
+    if (liveCloseLockedRef.current || auctionFinalizedRef.current) return;
 
     setIsListening(true);
     ensureMapRef<string, RawThreadEvent>(rawThreadEventsRef).clear();
-    if (simulatedBidsRef && typeof simulatedBidsRef === 'object') {
-      simulatedBidsRef.current = [];
-    }
+    simulatedBidsRef.current = [];
     setBids([]);
-    if (bidsRef && typeof bidsRef === 'object') {
-      bidsRef.current = [];
-    }
+    bidsRef.current = [];
 
     const sockets = new Map<string, WebSocket>();
     const activeRelayUrls = new Set<string>();
@@ -2191,7 +2260,7 @@ export default function App() {
     let watchdogTimer: ReturnType<typeof setInterval> | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
-    const canKeepReconnecting = () => !stopped && !liveCloseLockedRef.current;
+    const canKeepReconnecting = () => !stopped && !liveCloseLockedRef.current && !auctionFinalizedRef.current;
 
     const clearReconnectTimer = (url: string) => {
       const timer = reconnectTimers.get(url);
@@ -2521,7 +2590,7 @@ export default function App() {
       window.addEventListener('online', onOnline);
     }
 
-    decodedRelays.forEach(relayUrl => {
+    decodedRelaysRef.current.forEach(relayUrl => {
       addRelayToPool(relayUrl);
     });
 
@@ -2563,16 +2632,17 @@ export default function App() {
 
   // Discover NIP-65 (kind 10002) relays for the auctioneer and merge into the live pool
   useEffect(() => {
-    if (!authorPubkey || liveCloseLockedRef.current || auctionFinalized) return;
+    if (!authorPubkey || liveCloseLockedRef.current || auctionFinalizedRef.current) return;
 
     let cancelled = false;
-    const seeds = Array.from(new Set([...decodedRelays, ...DEFAULT_RELAYS]));
+    const seeds = Array.from(new Set([...decodedRelaysRef.current, ...DEFAULT_RELAYS]));
 
-    fetchNip65Relays(authorPubkey, seeds, () => cancelled || liveCloseLockedRef.current || auctionFinalized)
+    fetchNip65Relays(authorPubkey, seeds, () => cancelled || liveCloseLockedRef.current || auctionFinalizedRef.current)
       .then((discovered) => {
-        if (cancelled || discovered.length === 0 || liveCloseLockedRef.current || auctionFinalized) return;
+        if (cancelled || discovered.length === 0 || liveCloseLockedRef.current || auctionFinalizedRef.current) return;
         setDecodedRelays(prev => {
           const merged = Array.from(new Set([...prev, ...discovered]));
+          decodedRelaysRef.current = merged;
           return merged.length === prev.length ? prev : merged;
         });
         for (const url of discovered) {
@@ -2587,7 +2657,7 @@ export default function App() {
 
   // Parse Nostr event content to extract bid amounts in satoshis across nested threads
   const parseAndAddBid = (ev: any, relayUrl: string, seenSet?: Set<string>) => {
-    if (liveCloseLockedRef.current) return;
+    if (liveCloseLockedRef.current || auctionFinalizedRef.current) return;
     if (!ev || !ev.content || !ev.id || !ev.pubkey) return;
     const evId = ev.id.toLowerCase();
     if (seenSet && seenSet.has(evId)) return;
@@ -2612,15 +2682,13 @@ export default function App() {
       const currentBids = ensureArrayRef<Bid>(bidsRef);
       if (currentBids.some(b => b.id === newBid.id)) return;
       const nextBids = [...currentBids, newBid].sort(compareBidsByAmount);
-      if (bidsRef && typeof bidsRef === 'object') {
-        bidsRef.current = nextBids;
-      }
+      bidsRef.current = nextBids;
       setBids(nextBids);
     }
   };
 
   const injectSimulatedBid = (sats: number, name: string) => {
-    if (liveCloseLockedRef.current || auctionFinalized) return;
+    if (liveCloseLockedRef.current || auctionFinalizedRef.current) return;
     const fakeId = `sim_${Math.random().toString(16).substring(2, 10)}`;
     const fakePubkey = `npub1${name.toLowerCase()}000000000000000000000000000000000000000000`;
     const simulatedBid: Bid = {
@@ -2629,17 +2697,14 @@ export default function App() {
       content: `I am bidding ${sats.toLocaleString()} sats in this auction! Let's win this item.`,
       amountSats: sats,
       createdAt: Math.floor(Date.now() / 1000),
-      relayUrl: decodedRelays[0] || 'wss://relay.damus.io'
+      relayUrl: decodedRelaysRef.current[0] || 'wss://relay.damus.io'
     };
 
     const simList = [...ensureArrayRef<Bid>(simulatedBidsRef), simulatedBid];
-    if (simulatedBidsRef && typeof simulatedBidsRef === 'object') {
-      simulatedBidsRef.current = simList;
-    }
-    const nextBids = [...ensureArrayRef<Bid>(bidsRef), simulatedBid].sort(compareBidsByAmount);
-    if (bidsRef && typeof bidsRef === 'object') {
-      bidsRef.current = nextBids;
-    }
+    simulatedBidsRef.current = simList;
+    const baseBids = ensureArrayRef<Bid>(bidsRef).filter(b => !b.id.startsWith('sim_'));
+    const nextBids = [...baseBids, ...simList].sort(compareBidsByAmount);
+    bidsRef.current = nextBids;
     setBids(nextBids);
   };
 
@@ -2669,8 +2734,8 @@ export default function App() {
     if (poll !== 120) parts.push(`--poll-seconds ${poll}`);
     const logFile = (witnessLogPath || 'nostrauction_bids.jsonl').trim() || 'nostrauction_bids.jsonl';
     if (logFile !== 'nostrauction_bids.jsonl') parts.push(`--log ${shellQuote(logFile)}`);
-    const maxHops = parseNonNegativeInt(witnessMaxHops, 12);
-    if (maxHops > 0 && maxHops !== 12) parts.push(`--max-hops ${maxHops}`);
+    const maxHops = parseNonNegativeInt(witnessMaxHops, 0);
+    if (maxHops > 0) parts.push(`--max-hops ${maxHops}`);
     const budget = Number(witnessSweepBudget);
     if (Number.isFinite(budget) && budget > 0 && budget !== 45) parts.push(`--sweep-budget ${budget}`);
     if (witnessNoNip65) parts.push('--no-nip65');
@@ -2691,7 +2756,7 @@ export default function App() {
       nevent: neventInput.trim() || DEFAULT_TEST_NEVENT,
       startingBid: startingBidNum,
       targetBlock: targetBlockNum,
-      relays: decodedRelays,
+      relays: decodedRelaysRef.current,
     });
     const blob = new Blob([source], { type: 'text/x-python;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -2702,7 +2767,7 @@ export default function App() {
     link.click();
     document.body.removeChild(link);
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }, [decodedRelays, neventInput, startingBidNum, targetBlockNum]);
+  }, [neventInput, startingBidNum, targetBlockNum]);
 
   const formatBtc = (sats: number) => {
     return (sats / 100000000).toFixed(8) + " BTC";
@@ -2778,7 +2843,7 @@ export default function App() {
       winnerNeventRef = nip19.neventEncode({
         id: winner.id,
         ...(hexPubkey ? { author: hexPubkey } : {}),
-        relays: decodedRelays.slice(0, 3),
+        relays: decodedRelaysRef.current.slice(0, 3),
       });
     } catch {
       winnerNeventRef = winner.id;
@@ -2799,7 +2864,7 @@ export default function App() {
 
     lines.push('Live-Witnessed on https://nostrauction.shakespeare.wtf');
     return lines.join('\n');
-  }, [closingBlockTimestamp, decodedRelays, liveWitnessedAt, targetBlockNum, winnerDisplayedAt]);
+  }, [closingBlockTimestamp, liveWitnessedAt, targetBlockNum, winnerDisplayedAt]);
 
   const copyWinnerAnnouncement = useCallback(async (winner: Bid | null, tied: Bid[]) => {
     const text = buildWinnerAnnouncementText(winner, tied);
@@ -3360,7 +3425,7 @@ export default function App() {
               <p className="text-xs text-slate-400 mt-1 font-mono">Waiting for relay replies or use the tester panel to simulate bids.</p>
               <button
                 onClick={() => injectSimulatedBid(275000, "Satoshi")}
-                disabled={liveCloseLockedRef.current}
+                disabled={liveCloseLockedRef.current || auctionFinalized}
                 className="mt-4 px-4 py-2 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors shadow-lg"
               >
                 Simulate First Bid (275,000 sats)
@@ -3673,7 +3738,7 @@ export default function App() {
                         onClick={() => {
                           injectSimulatedBid(320000, "CyberSatoshi");
                         }}
-                        disabled={liveCloseLockedRef.current}
+                        disabled={liveCloseLockedRef.current || auctionFinalized}
                         className="py-2 px-3 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-xs font-mono rounded-lg transition-colors text-center cursor-pointer"
                       >
                         Bid 320,000 sats
@@ -3683,7 +3748,7 @@ export default function App() {
                         onClick={() => {
                           injectSimulatedBid(400000, "LightningWhale");
                         }}
-                        disabled={liveCloseLockedRef.current}
+                        disabled={liveCloseLockedRef.current || auctionFinalized}
                         className="py-2 px-3 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-xs font-mono rounded-lg transition-colors text-center cursor-pointer"
                       >
                         Bid 400,000 sats
@@ -3780,10 +3845,10 @@ export default function App() {
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] font-mono text-slate-400 mb-1">Max Hops</label>
+                        <label className="block text-[11px] font-mono text-slate-400 mb-1">Max Hops (0=all)</label>
                         <input
                           type="number"
-                          min={1}
+                          min={0}
                           value={witnessMaxHops}
                           onChange={e => setWitnessMaxHops(e.target.value)}
                           className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100"
