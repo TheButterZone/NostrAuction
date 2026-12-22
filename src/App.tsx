@@ -58,10 +58,11 @@ const DEFAULT_RELAYS = [
 const WITNESS_SCRIPT_BODY = `"""
 NostrAuction lightweight zero-dependency stdlib terminal witness.
 
-1. Monitors wss://mempool.space/api/v1/ws (with REST fallback & monotonic height guard).
+1. Monitors wss://mempool.space/api/v1/ws (with periodic REST tip checks & monotonic height guard).
 2. Runs short-lived REQ/EOSE backfill sweeps across DEFAULT_RELAYS + NIP-65 kind 10002 relays.
-3. Appends every seen bid event to a JSONL witness log and prints only newly seen bids.
-4. On closing block, runs one final sweep, fetches the closing block timestamp, and locks winner/tie.
+3. Maintains persistent live REQ streams across relays so newly arriving bids print immediately.
+4. Appends every seen bid event to a JSONL witness log and prints only newly seen bids.
+5. On closing block, runs one final ingestion sweep, fetches the closing block timestamp, and locks winner/tie.
 """
 
 from __future__ import annotations
@@ -604,13 +605,22 @@ def run_backfill_sweep(
     author_pubkey: str,
     starting_bid: int,
     on_event: callable,
+    known_targets: Optional[Set[str]] = None,
+    queried_targets: Optional[Set[str]] = None,
+    force_requery: bool = False,
     per_relay_timeout: float = 4.0,
     max_hops: int = 12,
     chunk_size: int = 80,
     max_seconds: float = 45.0,
-) -> None:
+) -> Set[str]:
     visited_targets: Set[str] = {x.lower() for x in root_ids if x}
-    frontier: Set[str] = set(visited_targets)
+    if known_targets:
+        visited_targets.update(x.lower() for x in known_targets if x)
+    # Skip targets already swept on prior passes unless force_requery is set for the final close sweep.
+    already_queried: Set[str] = set() if force_requery else {x.lower() for x in (queried_targets or set()) if x}
+    frontier: Set[str] = {x for x in visited_targets if x not in already_queried} if not force_requery else set(visited_targets)
+    if not frontier and not force_requery:
+        frontier = {x.lower() for x in root_ids if x}
     pending_by_parent: Dict[str, List[Tuple[dict, str]]] = {}
     accepted_ids: Set[str] = set(visited_targets)
     lock = threading.Lock()
@@ -630,7 +640,7 @@ def run_backfill_sweep(
         on_event(ev, relay_url)
 
         for r in [ev_id] + refs:
-            if r and r not in visited_targets:
+            if r and r not in visited_targets and r not in already_queried:
                 next_frontier.add(r)
 
         queued = pending_by_parent.pop(ev_id, None)
@@ -644,6 +654,7 @@ def run_backfill_sweep(
         targets = sorted(frontier)
         frontier.clear()
         visited_targets.update(targets)
+        already_queried.update(targets)
         next_frontier: Set[str] = set()
         include_author = hop == 1 and bool(author_pubkey)
 
@@ -708,7 +719,93 @@ def run_backfill_sweep(
             remaining_budget = max(0.1, (sweep_start + max_seconds) - time.monotonic())
             t.join(timeout=min(per_relay_timeout + 1.0, remaining_budget))
 
-        frontier = next_frontier
+        frontier = {x for x in next_frontier if x not in already_queried}
+
+    if queried_targets is not None:
+        queried_targets.update(already_queried)
+
+    return accepted_ids
+
+
+def run_live_relay_stream(
+    relays: List[str],
+    root_ids: Set[str],
+    author_pubkey: str,
+    on_event: callable,
+    stop_event: threading.Event,
+    known_targets_ref: Dict[str, Set[str]],
+    targets_lock: threading.Lock,
+    active_sockets: List[StdlibWebSocket],
+    sockets_lock: threading.Lock,
+) -> None:
+    def stream_relay(url: str) -> None:
+        backoff = 1.0
+        while not stop_event.is_set():
+            sub_token = os.urandom(3).hex()
+            ws = StdlibWebSocket(url, timeout=10.0)
+            try:
+                ws.connect()
+                backoff = 1.0
+                with sockets_lock:
+                    active_sockets.append(ws)
+                with targets_lock:
+                    targets = sorted(known_targets_ref.get("ids") or root_ids)
+                for idx, chunk in enumerate(_chunked(targets, 80)):
+                    ws.send_json(["REQ", f"live_e_{sub_token}_{idx}", {"kinds": [1, 1111], "#e": chunk}])
+                    ws.send_json(["REQ", f"live_E_{sub_token}_{idx}", {"kinds": [1, 1111], "#E": chunk}])
+                if author_pubkey:
+                    ws.send_json(["REQ", f"live_a_{sub_token}", {"kinds": [1, 1111], "authors": [author_pubkey]}])
+
+                last_resub = time.monotonic()
+                while not stop_event.is_set():
+                    raw = ws.recv_text()
+                    if raw is None:
+                        continue
+                    try:
+                        data = json.loads(raw)
+                    except json.JSONDecodeError:
+                        data = None
+                    if isinstance(data, list) and len(data) >= 3 and data[0] == "EVENT" and isinstance(data[2], dict):
+                        ev = data[2]
+                        ev_id = str(ev.get("id", "")).lower()
+                        tags = ev.get("tags") if isinstance(ev.get("tags"), list) else []
+                        refs = [
+                            str(t[1]).lower()
+                            for t in tags
+                            if isinstance(t, list) and len(t) >= 2 and t[0] in ("e", "E") and t[1]
+                        ]
+                        with targets_lock:
+                            known = known_targets_ref.setdefault("ids", set(root_ids))
+                            belongs = ev_id in known or any(r in known for r in refs)
+                            if belongs and ev_id:
+                                known.add(ev_id)
+                                for r in refs:
+                                    if r:
+                                        known.add(r)
+                        if belongs:
+                            on_event(ev, url)
+
+                    if time.monotonic() - last_resub >= 45.0:
+                        last_resub = time.monotonic()
+                        with targets_lock:
+                            targets = sorted(known_targets_ref.get("ids") or root_ids)
+                        for idx, chunk in enumerate(_chunked(targets, 80)):
+                            ws.send_json(["REQ", f"live_e_{sub_token}_{idx}", {"kinds": [1, 1111], "#e": chunk}])
+                            ws.send_json(["REQ", f"live_E_{sub_token}_{idx}", {"kinds": [1, 1111], "#E": chunk}])
+            except Exception:
+                pass
+            finally:
+                ws.close()
+                with sockets_lock:
+                    if ws in active_sockets:
+                        active_sockets.remove(ws)
+
+            if not stop_event.is_set():
+                stop_event.wait(timeout=backoff)
+                backoff = min(backoff * 2.0, 30.0)
+
+    for url in relays:
+        threading.Thread(target=stream_relay, args=(url,), daemon=True).start()
 
 
 def main() -> int:
@@ -742,20 +839,26 @@ def main() -> int:
 
     nip65_relays: List[str] = []
     if not args.no_nip65 and author_pubkey:
-        print(f"[nip65] Querying kind 10002 for {author_pubkey[:12]}...")
+        print(f"[nip65] Querying kind 10002 for {author_pubkey[:12]}...", flush=True)
         nip65_relays = fetch_nip65_relays(author_pubkey, seed_relays)
         if nip65_relays:
-            print(f"[nip65] Discovered {len(nip65_relays)} relays: {', '.join(nip65_relays)}")
+            print(f"[nip65] Discovered {len(nip65_relays)} relays: {', '.join(nip65_relays)}", flush=True)
 
     relays = list(dict.fromkeys(seed_relays + nip65_relays))
 
     state_lock = threading.Lock()
+    targets_lock = threading.Lock()
+    sockets_lock = threading.Lock()
     stop_event = threading.Event()
     locked_event = threading.Event()
 
     bids_by_id: Dict[str, Bid] = {}
     seen_event_ids: Set[str] = set()
+    known_targets_ref: Dict[str, Set[str]] = {"ids": set(root_ids)}
+    queried_targets: Set[str] = set()
     best_height: Optional[int] = None
+    active_relay_sockets: List[StdlibWebSocket] = []
+    active_mempool_ws: List[StdlibWebSocket] = []
 
     tip_str = http_get_text("https://mempool.space/api/blocks/tip/height")
     if tip_str and tip_str.isdigit():
@@ -810,14 +913,36 @@ def main() -> int:
                 if announce_new:
                     print(f"[bid] {amount:>12,} sats | {npub_encode(pubkey)[:16]}... | {relay_url} | {content[:80]!r}", flush=True)
 
+    def close_all_sockets() -> None:
+        with sockets_lock:
+            for ws in list(active_relay_sockets):
+                ws.close()
+        for ws in list(active_mempool_ws):
+            ws.close()
+
     def lock_auction(height: int, observed_ts: Optional[int]) -> None:
         if locked_event.is_set():
             return
         locked_event.set()
         witnessed_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-        print(f"\\n[close] Block {height:,} reached — running final backfill sweep across {len(relays)} relays...", flush=True)
-        run_backfill_sweep(relays, root_ids, author_pubkey, args.start, lambda ev, u: record_event(ev, u, announce_new=True), max_hops=args.max_hops, max_seconds=args.sweep_budget)
+        print(f"\\n[close] Block {height:,} reached — running final ingestion sweep across {len(relays)} relays...", flush=True)
+        with targets_lock:
+            known_snapshot = set(known_targets_ref.get("ids") or root_ids)
+        final_targets = run_backfill_sweep(
+            relays,
+            root_ids,
+            author_pubkey,
+            args.start,
+            lambda ev, u: record_event(ev, u, announce_new=True),
+            known_targets=known_snapshot,
+            queried_targets=queried_targets,
+            force_requery=True,
+            max_hops=args.max_hops,
+            max_seconds=args.sweep_budget,
+        )
+        with targets_lock:
+            known_targets_ref["ids"] = final_targets
 
         ts = observed_ts if observed_ts is not None else fetch_block_timestamp(height)
         with state_lock:
@@ -844,15 +969,51 @@ def main() -> int:
             sys.stdout.write("\\a")
             sys.stdout.flush()
         stop_event.set()
+        close_all_sockets()
+
+    def check_rest_tip_and_lock() -> bool:
+        nonlocal best_height
+        tip = http_get_text("https://mempool.space/api/blocks/tip/height")
+        if tip and tip.isdigit():
+            h = int(tip)
+            with state_lock:
+                if best_height is None or h > best_height:
+                    best_height = h
+                current_best = best_height
+            if current_best >= args.block:
+                lock_auction(current_best, None)
+                return True
+        return False
 
     print("[backfill] Loading existing bids across relays...", flush=True)
-    run_backfill_sweep(relays, root_ids, author_pubkey, args.start, lambda ev, u: record_event(ev, u, announce_new=True), max_hops=args.max_hops, max_seconds=args.sweep_budget)
+    initial_targets = run_backfill_sweep(
+        relays,
+        root_ids,
+        author_pubkey,
+        args.start,
+        lambda ev, u: record_event(ev, u, announce_new=True),
+        queried_targets=queried_targets,
+        max_hops=args.max_hops,
+        max_seconds=args.sweep_budget,
+    )
+    with targets_lock:
+        known_targets_ref["ids"] = initial_targets
 
-    if best_height is not None and best_height >= args.block:
-        lock_auction(best_height, None)
+    if check_rest_tip_and_lock():
         return 0
 
-    active_mempool_ws: List[StdlibWebSocket] = []
+    print(f"[live] Streaming incoming bids across {len(relays)} relays...", flush=True)
+    run_live_relay_stream(
+        relays,
+        root_ids,
+        author_pubkey,
+        lambda ev, u: record_event(ev, u, announce_new=True),
+        stop_event,
+        known_targets_ref,
+        targets_lock,
+        active_relay_sockets,
+        sockets_lock,
+    )
 
     def mempool_worker() -> None:
         nonlocal best_height
@@ -890,37 +1051,51 @@ def main() -> int:
                             lock_auction(h, int(ts) if isinstance(ts, (int, float)) else None)
                             return
             except Exception:
-                tip = http_get_text("https://mempool.space/api/blocks/tip/height")
-                if tip and tip.isdigit():
-                    h = int(tip)
-                    with state_lock:
-                        if best_height is None or h > best_height:
-                            best_height = h
-                    if h >= args.block:
-                        lock_auction(h, None)
-                        return
+                if check_rest_tip_and_lock():
+                    return
             finally:
                 ws.close()
                 active_mempool_ws.clear()
 
             if not stop_event.is_set() and not locked_event.is_set():
-                time.sleep(backoff)
+                stop_event.wait(timeout=backoff)
                 backoff = min(backoff * 2.0, 30.0)
 
     threading.Thread(target=mempool_worker, daemon=True).start()
 
     try:
         next_sweep = time.monotonic() + max(1, args.poll_seconds)
+        next_tip_check = time.monotonic() + 15.0
         while not stop_event.is_set():
             time.sleep(0.5)
-            if args.poll_seconds > 0 and not locked_event.is_set() and time.monotonic() >= next_sweep:
-                next_sweep = time.monotonic() + args.poll_seconds
-                run_backfill_sweep(relays, root_ids, author_pubkey, args.start, lambda ev, u: record_event(ev, u, announce_new=True), max_hops=args.max_hops, max_seconds=args.sweep_budget)
+            now = time.monotonic()
+            if not locked_event.is_set() and now >= next_tip_check:
+                next_tip_check = now + 15.0
+                if check_rest_tip_and_lock():
+                    break
+            if args.poll_seconds > 0 and not locked_event.is_set() and now >= next_sweep:
+                next_sweep = now + args.poll_seconds
+                with targets_lock:
+                    known_snapshot = set(known_targets_ref.get("ids") or root_ids)
+                updated_targets = run_backfill_sweep(
+                    relays,
+                    root_ids,
+                    author_pubkey,
+                    args.start,
+                    lambda ev, u: record_event(ev, u, announce_new=True),
+                    known_targets=known_snapshot,
+                    queried_targets=queried_targets,
+                    max_hops=args.max_hops,
+                    max_seconds=args.sweep_budget,
+                )
+                with targets_lock:
+                    known_targets_ref["ids"] = updated_targets
+                if check_rest_tip_and_lock():
+                    break
     except KeyboardInterrupt:
         print("\\n[exit] Interrupted by user.")
         stop_event.set()
-        for ws in list(active_mempool_ws):
-            ws.close()
+        close_all_sockets()
         return 130
 
     return 0
@@ -1437,7 +1612,7 @@ export default function App() {
   const [bids, setBids] = useState<Bid[]>([]);
   const [relaysStatus, setRelaysStatus] = useState<RelayStatus[]>([]);
   const [isListening, setIsListening] = useState<boolean>(false);
-const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [copiedAnnouncement, setCopiedAnnouncement] = useState<boolean>(false);
   const [showTesterModal, setShowTesterModal] = useState<boolean>(false);
   const [modalTab, setModalTab] = useState<'config' | 'witness'>('config');
