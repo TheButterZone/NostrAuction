@@ -10,6 +10,7 @@ import {
   Settings2, CheckCircle2, ShieldAlert, Bell, Download
 } from 'lucide-react';
 import { nip19 } from 'nostr-tools';
+import { toggleAuctionView } from './auctionView';
 import bitcoinSoundUrl from '../src/TheButterZone-NostrAuction.wav';
 
 interface Bid {
@@ -1677,8 +1678,14 @@ export default function App() {
   const [isListening, setIsListening] = useState<boolean>(false);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [copiedAnnouncement, setCopiedAnnouncement] = useState<boolean>(false);
-  const [showTesterModal, setShowTesterModal] = useState<boolean>(false);
-  const [modalTab, setModalTab] = useState<'config' | 'witness'>('config');
+  const [showTesterModal, setShowTesterModal] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('configure') === '1';
+  });
+  const [modalTab, setModalTab] = useState<'config' | 'witness'>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('configure') === '1' ? 'config' : 'config';
+  });
   const [witnessPollSeconds, setWitnessPollSeconds] = useState<string>('120');
   const [witnessLogPath, setWitnessLogPath] = useState<string>('nostrauction_bids.jsonl');
   const [witnessNoBell, setWitnessNoBell] = useState<boolean>(false);
@@ -1693,6 +1700,16 @@ export default function App() {
 
   const soundAudioRef = useRef<HTMLAudioElement | null>(null);
   const lastFinalizedSoundRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('configure') === '1') {
+      setModalTab('config');
+      setShowTesterModal(true);
+      url.searchParams.delete('configure');
+      window.history.replaceState({}, '', url.toString());
+    }
+  }, []);
 
   const getSoundAudio = useCallback(() => {
     if (typeof window === 'undefined') return null;
@@ -2915,13 +2932,18 @@ export default function App() {
 
         {/* Left group: Logo/wordmark + mobile Configure Auction button directly underneath */}
         <div className="flex flex-col items-start gap-2.5 min-w-0">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={() => toggleAuctionView('directory')}
+            title="Switch to Auctions Directory"
+            className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer group"
+          >
             <svg
               xmlns="http://www.w3.org/2000/svg"
               viewBox="0 0 64 64"
               width="64"
               height="64"
-              className="w-8 h-8 rounded-[14px] shrink-0"
+              className="w-8 h-8 rounded-[14px] shrink-0 group-hover:opacity-90 transition-opacity"
               aria-label="NostrAuction ostrich gavel icon"
             >
               <rect x="0" y="0" width="64" height="64" rx="14" fill="#EED9B5" />
@@ -2985,10 +3007,10 @@ export default function App() {
               />
               <rect x="5" y="33.5" width="54" height="4.8" rx="1.8" fill="#655A4E" stroke="#807153" strokeWidth="1.1" />
             </svg>
-            <span className="text-base sm:text-lg font-bold tracking-tight text-white">
+            <span className="text-base sm:text-lg font-bold tracking-tight text-white group-hover:text-amber-300 transition-colors">
               NostrAuction <span className="text-amber-400 font-mono text-[11px] sm:text-xs ml-1 px-1.5 sm:px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/20">AUCTION TERMINAL</span>
             </span>
-          </div>
+          </button>
 
           {/* Mobile/tablet button group directly below logo/title, left-aligned */}
           <div className="flex md:hidden items-center gap-2">
@@ -3561,11 +3583,6 @@ export default function App() {
         </div>
 
       </main>
-
-      {/* Footer */}
-      <footer className="border-t border-slate-800/80 bg-slate-900/40 py-6 px-6 text-center text-xs text-slate-400 font-mono">
-        <p><a href="https://github.com/TheButterZone/NostrAuction" target="_blank">NostrAuction Nostr Auction Terminal</a> · Powered by Decentralized Relays & Bitcoin Block Height Verification · <a href="bitcoin:bc1qn5kua7a4r7xasgnd6mt4k5huv45gcm3rs545u2">LLM war-coded by TheButterZone</a></p>
-      </footer>
 
       {/* Configuration, Tester & Terminal Witness Modal */}
       {showTesterModal && (
